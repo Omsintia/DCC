@@ -6,7 +6,7 @@ namespace DnsCryptControl.Core.Sources;
 
 /// <summary>
 /// Parses the v2 resolver/relay list format (public-resolvers.md / relays.md) exactly as
-/// dnscrypt-proxy 2.1.16's <c>parseV2</c> reads it, with deliberate hardening. Fail-closed:
+/// dnscrypt-proxy 2.1.20's <c>parseV2</c> reads it, with deliberate hardening. Fail-closed:
 /// never throws; hostile input yields typed results, size caps bound the work.
 /// </summary>
 public static class ResolverListParser
@@ -120,12 +120,13 @@ public static class ResolverListParser
                 anomalies.Add("Mixed protocols across stamps — the proxy picks one at random.");
 
             if (!seenNames.Add(name))
-                warnings.Add($"Duplicate server name [{name}] — a later definition overrides the earlier stamp.");
+                warnings.Add($"Duplicate server name [{name}] — a later eligible definition can replace the registered stamp.");
 
-            var selectable = IsSelectableName(name) && stamps.Count > 0;
+            var selectable = proxyStop is null && IsSelectableName(name) && stamps.Count > 0;
 
             entries.Add(new ResolverListEntry(
-                name, rawName, description, stampStrings, stamps, stampErrors, selectable, anomalies));
+                name, rawName, description, stampStrings, stamps, stampErrors, selectable, anomalies)
+                { AfterSourceError = proxyStop.HasValue });
         }
 
         return new ResolverListParseResult(entries, warnings, proxyStop, WholeFileInvalid: false, truncated);

@@ -120,6 +120,7 @@ public class DnsAttributionWatcherTests
         var (watcher, clock) = Build();
         using (watcher)
         {
+            watcher.GetSince(0);
             watcher.HandleQueryEvent(4242, "a.example.com");
             watcher.HandleQueryEvent(4242, "b.example.com");
 
@@ -148,6 +149,7 @@ public class DnsAttributionWatcherTests
         var (watcher, clock) = Build();
         using (watcher)
         {
+            watcher.GetSince(0);
             var lookupAt = clock.Now - TimeSpan.FromMilliseconds(1200); // flushed 1.2 s later
 
             watcher.HandleQueryEvent(4242, "late.example", lookupAt);
@@ -165,6 +167,7 @@ public class DnsAttributionWatcherTests
         var (watcher, clock) = Build();
         using (watcher)
         {
+            watcher.GetSince(0);
             watcher.HandleQueryEvent(4242, "odd.example", clock.Now + TimeSpan.FromMilliseconds(offsetMs));
 
             var rec = Assert.Single(watcher.GetSince(0).Records);
@@ -178,6 +181,7 @@ public class DnsAttributionWatcherTests
         var (watcher, _) = Build();
         using (watcher)
         {
+            watcher.GetSince(0);
             watcher.HandleQueryEvent(Environment.ProcessId, "self.example");
 
             var record = Assert.Single(watcher.GetSince(0).Records);
@@ -192,6 +196,7 @@ public class DnsAttributionWatcherTests
         var (watcher, _) = Build();
         using (watcher)
         {
+            watcher.GetSince(0);
             // PIDs are multiples of 4 on Windows; an odd PID can never name a real process, which
             // models the exited-at-capture case deterministically.
             watcher.HandleQueryEvent(1_000_001, "gone.example");
@@ -289,6 +294,7 @@ public class DnsAttributionWatcherTests
         var (watcher, clock) = Build();
         using (watcher)
         {
+            watcher.GetSince(0);
             var psi = new ProcessStartInfo("cmd.exe")
             {
                 RedirectStandardInput = true, // keeps cmd waiting on stdin until we kill it
@@ -343,20 +349,39 @@ public class DnsAttributionWatcherTests
     }
 
     [Fact]
+    public async Task CallbackAfterStop_cannotRestoreClearedHistory()
+    {
+        var (watcher, _) = Build();
+        using (watcher)
+        {
+            watcher.GetSince(0);
+            watcher.HandleQueryEvent(4242, "finished.example");
+            await watcher.StopAsync(CancellationToken.None);
+
+            watcher.HandleQueryEvent(4242, "delayed.example");
+
+            Assert.Empty(watcher.GetSince(0).Records);
+            Assert.False(watcher.IsSessionRequested);
+        }
+    }
+
+    [Fact]
     public void PollAfterDispose_isANoOpRead_neverARestart()
     {
         var (watcher, _) = Build();
+        watcher.GetSince(0);
         watcher.HandleQueryEvent(4242, "a.example.com");
         watcher.Dispose();
 
         // A racing pipe request after shutdown must neither throw nor re-arm the gate.
         var snapshot = watcher.GetSince(0);
         Assert.Equal(1, snapshot.LastSeq);
+        Assert.Empty(snapshot.Records);
         Assert.False(watcher.IsSessionRequested);
     }
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public async Task LiveEtw_capturesRealDnsClientEvents()
     {
         if (!OperatingSystem.IsWindows()) return;

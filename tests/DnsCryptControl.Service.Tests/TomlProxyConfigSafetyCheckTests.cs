@@ -331,5 +331,8 @@ bootstrap_resolvers = ['127.0.0.1:53']
         }
         public void Remove(string name) => Rules.RemoveAll(r => string.Equals(r.Name, name, System.StringComparison.OrdinalIgnoreCase));
         public System.Collections.Generic.IReadOnlyCollection<string> ListNames() => Rules.ConvertAll(r => r.Name);
+        public bool? CanEnforceLocalRules() => true;
+        public bool AreRulesEffective(System.Collections.Generic.IReadOnlyCollection<FirewallRuleDescriptor> rules) =>
+            System.Linq.Enumerable.All(rules, Rules.Contains);
     }
 }

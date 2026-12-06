@@ -29,5 +29,7 @@ public static class IpcProtocol
     // refuse a mixed pair before sending. v5 ALSO carries the GetDnsAttributions verb (per-app
     // query attribution — the Query Monitor's App column): both shipped in the same release, so
     // the verb RIDES the framing bump rather than costing a v6 of its own.
-    public const int Version = 5;
+    // v6: one operation owns the candidate, restart and rollback. Its result can be read by UUID.
+    // v7: Easy Crypt probe and current policy status require the matching policy-aware helper.
+    public const int Version = 7;
 }

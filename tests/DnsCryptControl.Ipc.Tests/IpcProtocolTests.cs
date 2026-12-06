@@ -16,8 +16,8 @@ namespace DnsCryptControl.Ipc.Tests;
 public class IpcProtocolTests
 {
     [Fact]
-    public void Version_is5_afterTheFramingCapRoseForBigBlocklists()
+    public void Version_is7_for_EasyCrypt_policy_and_route_probe()
     {
-        Assert.Equal(5, IpcProtocol.Version);
+        Assert.Equal(7, IpcProtocol.Version);
     }
 }

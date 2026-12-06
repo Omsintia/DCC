@@ -22,6 +22,10 @@ public static class IpcSerializer
     /// a 1 MiB pre-trust cap, so the full 16 MiB is only ever buffered for a verified caller.
     /// Payloads with tighter business bounds (the config save) enforce their OWN cap below this.</summary>
     public const int MaxBytes = 16_777_216; // 16 MiB
+    public const int MaxConfigRequestBytes = 1_048_576;
+
+    public static bool IsConfigRequestTooLarge(string requestJson) =>
+        Encoding.UTF8.GetByteCount(requestJson) > MaxConfigRequestBytes;
 
     // Both this pre-pass reader and IpcJsonContext [JsonSourceGenerationOptions] cap depth at 16, enforcing the limit consistently.
     private static readonly JsonReaderOptions ReaderGuard = new() { MaxDepth = 16 };

@@ -31,6 +31,8 @@ public class WriteConfigEndToEndTests : IDisposable
     private readonly FileSystemConfigStore _configStore;
     private readonly ProtectionStateStore _stateStore;
     private readonly CommandDispatcher _dispatcher;
+    private readonly StubProxy _proxy = new();
+    private Func<string, ProxyReadinessState> _readiness = _ => ProxyReadinessState.Ready;
 
     // Satisfies every OPSEC rule (same fixture as ProtectionAwareConfigWritePolicyTests).
     private const string SafeConfig =
@@ -53,7 +55,7 @@ public class WriteConfigEndToEndTests : IDisposable
         _stateStore = new ProtectionStateStore(_paths.ProtectionStateFile);
         var policy = new ProtectionAwareConfigWritePolicy(_stateStore);
         _dispatcher = new CommandDispatcher(HandlerRegistry.Build(
-            new StubProxy(),
+            _proxy,
             _configStore,
             new StubAdapters(),
             new StubLeak(),
@@ -65,7 +67,9 @@ public class WriteConfigEndToEndTests : IDisposable
             new StubBinaryInstaller(),
             new StubOrchestrator(),
             policy,
-            new StubAttributionSource()));
+            new StubAttributionSource(),
+            new FileSystemConfigStore.ApplyCoordinator(_configStore, _proxy, policy,
+                () => _stateStore.TryLoad(out var state) ? state.ProtectionEnabled : null, text => _readiness(text))));
     }
 
     public void Dispose()
@@ -100,6 +104,63 @@ public class WriteConfigEndToEndTests : IDisposable
     }
 
     // ---- the G1 scenarios ----
+
+    [Fact]
+    public void RepeatingATerminalApplyReturnsItsReceiptEvenIfCurrentPolicyWouldRefuseANewSave()
+    {
+        string basis = SeedConfig(SafeConfig);
+        SetProtection(false);
+        var id = Guid.NewGuid();
+        string Frame(Guid operation, string sha, string text) => IpcSerializer.Serialize(new IpcRequest(
+            IpcCommandType.ApplyConfig, IpcSerializer.SerializePayload(new ApplyConfigPayload(operation, sha, text))));
+        ConfigApplyState? Outcome(string frame) =>
+            IpcSerializer.DeserializePayload<Result<ConfigApplyResult>>(_dispatcher.Dispatch(frame))?.Value?.State;
+
+        var submitted = Frame(id, basis, UnsafeConfig);
+        Assert.Equal(ConfigApplyState.Applied, Outcome(submitted));
+        SetProtection(true);
+        Assert.Equal(ConfigApplyState.Applied, Outcome(submitted));
+        Assert.Equal(ConfigApplyState.Rejected, Outcome(Frame(Guid.NewGuid(), Sha256OfConfigFile(), UnsafeConfig)));
+        Assert.Equal(ConfigApplyState.Rejected, Outcome(Frame(Guid.NewGuid(), Sha256OfConfigFile(), "cache = 'invalid'")));
+        Assert.Equal(1, _proxy.Restarts);
+    }
+
+    [Fact]
+    public void FailedRestart_restoresStagedRulesAndConfig_andReplyLossCanBeReconciled()
+    {
+        var basis = SeedConfig(SafeConfig);
+        SetProtection(true);
+        var rules = _paths.RuleFilePath(RuleFileKind.BlockedNames);
+        File.WriteAllBytes(rules, "old.example\r\n"u8.ToArray());
+        var ruleRequest = IpcSerializer.SerializePayload(new WriteRuleFilePayload("BlockedNames", "new.example\n"));
+        var ruleReply = _dispatcher.Dispatch(IpcSerializer.Serialize(new IpcRequest(IpcCommandType.WriteRuleFile, ruleRequest)));
+        Assert.True(IpcSerializer.DeserializePayload<Result>(ruleReply)!.Success);
+        Assert.Equal("new.example\n", File.ReadAllText(rules));
+
+        string candidate = SafeConfig + "max_clients = 250\n";
+        _readiness = text =>
+        {
+            if (text == SafeConfig) return ProxyReadinessState.Ready;
+            Assert.Equal(candidate, text);
+            _proxy.State = ProxyServiceState.Stopped;
+            return ProxyReadinessState.Stopped;
+        };
+        var id = Guid.NewGuid();
+        var payload = IpcSerializer.SerializePayload(new ApplyConfigPayload(id, basis, candidate));
+        _ = _dispatcher.Dispatch(IpcSerializer.Serialize(new IpcRequest(IpcCommandType.ApplyConfig, payload)));
+
+        var query = IpcSerializer.SerializePayload(new GetConfigApplyResultPayload(id));
+        var response = _dispatcher.Dispatch(IpcSerializer.Serialize(new IpcRequest(IpcCommandType.GetConfigApplyResult, query)));
+        var result = IpcSerializer.DeserializePayload<Result<ConfigApplyResult>>(response);
+        Assert.NotNull(result?.Value);
+        Assert.Equal(ConfigApplyState.Restored, result.Value.State);
+        Assert.Equal(id, result.Value.OperationId);
+        Assert.Equal(basis, result.Value.BaseSha256, ignoreCase: true);
+        Assert.Equal(SafeConfig, File.ReadAllText(_paths.ConfigFile));
+        Assert.Equal("old.example\r\n"u8.ToArray(), File.ReadAllBytes(rules));
+        Assert.Equal(new ProtectionState(true, true, false), _stateStore.Load());
+        Assert.Equal(2, _proxy.Restarts);
+    }
 
     [Fact]
     public void WhileProtected_unsafeCandidate_isRefusedWithOpsecGuard_fileByteIdentical()
@@ -186,12 +247,19 @@ public class WriteConfigEndToEndTests : IDisposable
 
     private sealed class StubProxy : IProxyServiceController
     {
-        public PlatformResult<ProxyServiceState> GetState() => PlatformResult<ProxyServiceState>.Ok(ProxyServiceState.Running);
+        public ProxyServiceState State { get; set; } = ProxyServiceState.Running;
+        public int Restarts { get; private set; }
+        public PlatformResult<ProxyServiceState> GetState() => PlatformResult<ProxyServiceState>.Ok(State);
         public PlatformResult Install() => PlatformResult.Ok();
         public PlatformResult Uninstall() => PlatformResult.Ok();
         public PlatformResult Start() => PlatformResult.Ok();
         public PlatformResult Stop() => PlatformResult.Ok();
-        public PlatformResult Restart() => PlatformResult.Ok();
+        public PlatformResult Restart()
+        {
+            Restarts++;
+            State = ProxyServiceState.Running;
+            return PlatformResult.Ok();
+        }
     }
 
     private sealed class StubAdapters : IDnsAdapterConfigurator

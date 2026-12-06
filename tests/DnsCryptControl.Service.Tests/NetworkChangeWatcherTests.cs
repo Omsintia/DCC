@@ -169,7 +169,7 @@ public class NetworkChangeWatcherTests
     }
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public async Task LiveRegistration_reassertsOnRealAdapterChange()
     {
         if (!OperatingSystem.IsWindows()) return;

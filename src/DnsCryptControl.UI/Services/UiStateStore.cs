@@ -15,11 +15,23 @@ namespace DnsCryptControl.UI.Services;
 public sealed class UiStateStore : IUiStateStore
 {
     private readonly string _path;
+    private readonly object _writeLock = new();
+    private bool _revokePending;
 
     /// <param name="path">Defaults to <see cref="UiPaths.UiStateFile"/>. Tests inject a temp path.</param>
     public UiStateStore(string? path = null) => _path = path ?? UiPaths.UiStateFile;
 
     public UiState Load()
+    {
+        lock (_writeLock)
+        {
+            var state = Read();
+            if (_revokePending) state.PostQuantumPoolConsent = null;
+            return state;
+        }
+    }
+
+    private UiState Read()
     {
         try
         {
@@ -34,9 +46,31 @@ public sealed class UiStateStore : IUiStateStore
         catch (JsonException) { return new UiState(); }
     }
 
+    public bool SetPostQuantumPoolConsent(string? fingerprint)
+    {
+        lock (_writeLock)
+        {
+            var state = Read();
+            state.PostQuantumPoolConsent = fingerprint;
+            var saved = Write(state);
+            _revokePending = !saved && (fingerprint is null || _revokePending);
+            return saved;
+        }
+    }
+
     public void Save(UiState state)
     {
         ArgumentNullException.ThrowIfNull(state);
+        lock (_writeLock)
+        {
+            // Other preference pages may hold a copy from before a grant or revocation.
+            state.PostQuantumPoolConsent = _revokePending ? null : Read().PostQuantumPoolConsent;
+            if (Write(state)) _revokePending = false;
+        }
+    }
+
+    private bool Write(UiState state)
+    {
         try
         {
             var dir = Path.GetDirectoryName(_path);
@@ -47,8 +81,9 @@ public sealed class UiStateStore : IUiStateStore
             File.WriteAllText(tmp, json);
             if (File.Exists(_path)) File.Replace(tmp, _path, destinationBackupFileName: null);
             else File.Move(tmp, _path);
+            return true;
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 }

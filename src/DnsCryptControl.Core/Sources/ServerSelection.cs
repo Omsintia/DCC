@@ -3,10 +3,10 @@ using DnsCryptControl.Core.Toml;
 
 namespace DnsCryptControl.Core.Sources;
 
-/// <summary>Why an entry is or is not in the effective server pool (mirrors dnscrypt-proxy 2.1.16 registration).</summary>
+/// <summary>Why an entry is or is not in the effective server pool (mirrors dnscrypt-proxy 2.1.20 registration).</summary>
 public enum SelectionVerdict
 {
-    /// <summary>The proxy would register and use this server.</summary>
+    /// <summary>The configured filters admit this server. Runtime reachability and integrity checks can still exclude it.</summary>
     Included,
 
     /// <summary>Manual mode: the name is not in <c>server_names</c>.</summary>
@@ -32,6 +32,9 @@ public enum SelectionVerdict
 
     /// <summary>No stamp parsed — the proxy cannot use this entry.</summary>
     NoUsableStamp,
+
+    /// <summary>An earlier invalid block caused the proxy to stop parsing this source.</summary>
+    AfterSourceError,
 }
 
 /// <summary>The verdict for one list entry, plus whether it is a relay (routing infrastructure, not a pool server).</summary>
@@ -55,7 +58,7 @@ public sealed record PoolSummary(
 /// <summary>The full evaluation of a list against a config.</summary>
 public sealed record ServerSelectionResult(IReadOnlyList<ServerEvaluation> Evaluations, PoolSummary Pool);
 
-/// <summary>The config values the selection depends on. Absent keys resolve to the 2.1.16 defaults.</summary>
+/// <summary>The config values the selection depends on. Absent keys resolve to the 2.1.20 defaults.</summary>
 public sealed record ServerSelectionConfig(
     IReadOnlyList<string> ServerNames,
     IReadOnlyList<string> DisabledServerNames,
@@ -71,7 +74,7 @@ public sealed record ServerSelectionConfig(
     /// <summary>Automatic mode when <c>server_names</c> is empty; manual otherwise.</summary>
     public bool IsManual => ServerNames.Count > 0;
 
-    /// <summary>Reads the selection config from a document, applying the dnscrypt-proxy 2.1.16 defaults for absent keys.</summary>
+    /// <summary>Reads the selection config from a document, applying the dnscrypt-proxy 2.1.20 defaults for absent keys.</summary>
     public static ServerSelectionConfig FromDocument(TomlConfigDocument doc)
     {
         ArgumentNullException.ThrowIfNull(doc);
@@ -87,14 +90,14 @@ public sealed record ServerSelectionConfig(
             DohServers: Flag("doh_servers", true),
             ODoHServers: Flag("odoh_servers", false),
             RequireDnssec: Flag("require_dnssec", false),
-            RequireNolog: Flag("require_nolog", false),
-            RequireNofilter: Flag("require_nofilter", false));
+            RequireNolog: Flag("require_nolog", true),
+            RequireNofilter: Flag("require_nofilter", true));
     }
 }
 
 /// <summary>
-/// Proxy-faithful evaluation of which list entries would be live, and why the rest are excluded.
-/// The verdict logic is transcribed verbatim from dnscrypt-proxy 2.1.16 <c>updateRegisteredServers</c>
+/// Configuration-only evaluation of which list entries would be registered, and why the rest are excluded.
+/// The eligibility checks follow dnscrypt-proxy 2.1.20 <c>updateRegisteredServers</c>
 /// (branch order: server_names/require_* → disabled → family → protocol; relays exempt from
 /// server_names/require_*/protocol but family-filtered). This is the honesty engine behind the
 /// Resolvers grey-outs, the effective-pool count, and the zero-pool save block.
@@ -111,27 +114,21 @@ public static class ServerSelection
         foreach (var entry in entries)
             evaluations.Add(new ServerEvaluation(entry, Classify(entry, config), entry.IsRelay));
 
-        // Pool count dedups by prefixed name the way the proxy does — a later same-name entry
-        // OVERRIDES the earlier one's stamp ("Updating stamp for [x]"). So the AUTHORITATIVE entry
-        // for a name is the LAST one; counting any-included-with-that-name would falsely report a
-        // live pool when the final stamp is actually excluded (Core review 2026-07-02, a false-safe
-        // on the exact zero-pool guard this engine exists for).
-        var lastEvalByName = new Dictionary<string, ServerEvaluation>(StringComparer.Ordinal);
-        foreach (var evaluation in evaluations)
-            lastEvalByName[evaluation.Entry.Name] = evaluation; // last write wins
+        // updateRegisteredServers filters before replacing a registered stamp. An excluded
+        // duplicate cannot remove an earlier eligible server. Registry identity is case-sensitive,
+        // but the configuration's includesName lookup (pins and disables) is case-insensitive.
+        var includedCount = evaluations.Where(e => e.IsIncludedServer)
+            .Select(e => e.Entry.Name).Distinct(StringComparer.Ordinal).Count();
+        var listNames = entries.Select(e => e.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var missingPinned = config.ServerNames.Where(n => !listNames.Contains(n)).ToArray();
 
-        var includedNames = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (name, evaluation) in lastEvalByName)
-            if (evaluation.IsIncludedServer) includedNames.Add(name);
-
-        var missingPinned = config.ServerNames.Where(n => !lastEvalByName.ContainsKey(n)).ToArray();
-
-        var pool = new PoolSummary(includedNames.Count, includedNames.Count == 0, missingPinned, config.IsManual);
+        var pool = new PoolSummary(includedCount, includedCount == 0, missingPinned, config.IsManual);
         return new ServerSelectionResult(evaluations, pool);
     }
 
     private static SelectionVerdict Classify(ResolverListEntry entry, ServerSelectionConfig config)
     {
+        if (entry.AfterSourceError) return SelectionVerdict.AfterSourceError;
         if (!entry.HasUsableStamp) return SelectionVerdict.NoUsableStamp;
 
         // Mixed protocols (incl. relay vs non-relay) have no stable ROLE — the proxy shuffles the
@@ -190,7 +187,7 @@ public static class ServerSelection
         return SelectionVerdict.Included;
     }
 
-    // Verbatim 2.1.16 family classification + filter:
+    // Verbatim 2.1.20 family classification + filter:
     //   isIPv4, isIPv6 := true, false
     //   if proto == DoH { isIPv4, isIPv6 = true, true }        // DoH is dual-family
     //   if addr starts with '[' { isIPv4, isIPv6 = false, true } // bracketed IPv6
@@ -221,7 +218,7 @@ public static class ServerSelection
     private static bool Contains(IReadOnlyList<string> names, string name)
     {
         foreach (var n in names)
-            if (string.Equals(n, name, StringComparison.Ordinal)) return true;
+            if (string.Equals(n, name, StringComparison.OrdinalIgnoreCase)) return true;
         return false;
     }
 }

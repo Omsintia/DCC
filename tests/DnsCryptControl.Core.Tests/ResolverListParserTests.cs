@@ -5,7 +5,7 @@ using Xunit;
 namespace DnsCryptControl.Core.Tests;
 
 /// <summary>
-/// A3: <see cref="ResolverListParser"/> mirrors dnscrypt-proxy 2.1.16's parseV2 (substring
+/// A3: <see cref="ResolverListParser"/> mirrors dnscrypt-proxy 2.1.20's parseV2 (substring
 /// "## " split, 1:N stamps per entry, hard-abort semantics, prefix-inside-parser) with
 /// hardening (caps, IC-7 selectability, description sanitization). Fail-closed on hostile input.
 /// </summary>
@@ -176,6 +176,19 @@ public class ResolverListParserTests
         Assert.Equal(1, result.ProxyWouldStopAtEntryIndex); // proxy keeps [good], drops the rest
         Assert.True(result.IsBeyondProxyStop(1));
         Assert.False(result.IsBeyondProxyStop(0));
+    }
+
+    [Fact]
+    public void Displayed_entries_after_a_source_error_cannot_enter_the_registered_pool()
+    {
+        // 2.1.20 sources.go parseV2 returns immediately on a one-line block.
+        var result = ResolverListParser.Parse("## lonely\n## later\n" + DohCloudflare, "");
+        var entry = Assert.Single(result.Entries);
+        Assert.Equal("later", entry.Name);
+        Assert.Single(entry.Stamps);
+        Assert.False(entry.IsSelectable);
+        var config = ServerSelectionConfig.FromDocument(DnsCryptControl.Core.Toml.TomlConfigDocument.Parse(""));
+        Assert.True(ServerSelection.Evaluate(result.Entries, config).Pool.IsZeroPool);
     }
 
     [Fact]

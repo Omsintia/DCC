@@ -125,35 +125,14 @@ public sealed class IpcPipeServer : IAsyncDisposable
                     }
                 }
 
-                // Fix 2 (per-connection read timeout): create a linked CTS that
-                // cancels after ConnectionTimeout, so a stalled client cannot wedge
-                // the serial accept loop indefinitely. Pass connCts.Token (not ct)
-                // into HandleConnectionAsync so only this connection's reads are aborted.
-                //
-                // Dispatch hold-time note (bounded availability characteristic):
-                // connCts / ConnectionTimeout bounds the async FRAMING reads only (the
-                // ReadFrameAsync call before Dispatch). A synchronous privileged Dispatch
-                // — e.g. a service lifecycle operation such as Start/Stop — runs entirely
-                // inside _dispatcher.Dispatch(...) after the frame has been read, so it
-                // is NOT interrupted by connCts cancellation. Such an operation can hold
-                // the serial accept loop for up to the controller's own internal timeout
-                // (~30 s). This is an accepted bounded availability characteristic of the
-                // single-instance serial server design (one client at a time). A Phase 3/5
-                // follow-up could make Dispatch async and cancellable to tighten this bound.
-                using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                connCts.CancelAfter(ConnectionTimeout);
-
-                // Fix 3 (fault containment): any exception from the identity resolver,
-                // IsTrusted, framing, or dispatch denies/closes this connection and
-                // continues the loop. OperationCanceledException from the shutdown ct
-                // still breaks the loop; per-connection timeout (connCts only) continues.
+                // Bound each framing phase independently. Synchronous handlers own their operation deadlines.
                 try
                 {
-                    await HandleConnectionAsync(server, connCts.Token).ConfigureAwait(false);
+                    await HandleConnectionAsync(server, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    // Per-connection timeout fired (connCts cancelled, shutdown ct NOT cancelled).
+                    // A connection deadline expired while the server was still running.
                     // Treat as a dropped/slow client: fall through to finally → continue loop.
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -205,6 +184,8 @@ public sealed class IpcPipeServer : IAsyncDisposable
     /// </summary>
     internal async Task HandleConnectionAsync(Stream stream, CancellationToken ct)
     {
+        using var readBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readBudget.CancelAfter(ConnectionTimeout);
         // Gate: resolve caller identity and verify trust BEFORE dispatching anything.
         CallerIdentity? identity = null;
         if (stream is NamedPipeServerStream pipeStream)
@@ -223,11 +204,11 @@ public sealed class IpcPipeServer : IAsyncDisposable
             // the frame is discarded either way, 1 MiB is ample for the flush race this read
             // exists to settle, and an unauthenticated peer must not be able to make the
             // privileged helper buffer 16 MiB per denied connection. Fail-closed as ever.
-            _ = await IpcFraming.ReadFrameAsync(stream, DeniedFrameMaxBytes, ct).ConfigureAwait(false);
+            _ = await IpcFraming.ReadFrameAsync(stream, DeniedFrameMaxBytes, readBudget.Token).ConfigureAwait(false);
 
             var denied = IpcSerializer.SerializePayload(
                 Result.Fail(IpcErrorCode.NotAuthorized, "Caller is not a trusted, signed peer."));
-            await IpcFraming.WriteFrameAsync(stream, denied, ct).ConfigureAwait(false);
+            await IpcFraming.WriteFrameAsync(stream, denied, readBudget.Token).ConfigureAwait(false);
             // No post-write drain on the deny path. A denied (untrusted) caller has no delivery
             // guarantee: if Disconnect() discards its deny frame it just reads EOF, which it already
             // treats as "denied". Draining here would let an untrusted caller that opens the pipe,
@@ -238,7 +219,7 @@ public sealed class IpcPipeServer : IAsyncDisposable
         }
 
         // Read request, dispatch, write response — only reached for trusted callers.
-        var requestJson = await IpcFraming.ReadFrameAsync(stream, ct).ConfigureAwait(false);
+        var requestJson = await IpcFraming.ReadFrameAsync(stream, readBudget.Token).ConfigureAwait(false);
         if (requestJson is null)
             return; // malformed/oversized/truncated frame: drop the connection
 
@@ -249,8 +230,12 @@ public sealed class IpcPipeServer : IAsyncDisposable
         if (string.IsNullOrEmpty(responseJson))
             return;
 
-        await IpcFraming.WriteFrameAsync(stream, responseJson, ct).ConfigureAwait(false);
-        await DrainToClientAsync(stream, ct).ConfigureAwait(false);
+        // Trusted operations have their own runtime budgets. A slow operation must still be
+        // able to return its completed response after the request framing deadline has elapsed.
+        using var writeBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        writeBudget.CancelAfter(ConnectionTimeout);
+        await IpcFraming.WriteFrameAsync(stream, responseJson, writeBudget.Token).ConfigureAwait(false);
+        await DrainToClientAsync(stream, writeBudget.Token).ConfigureAwait(false);
     }
 
     /// <summary>

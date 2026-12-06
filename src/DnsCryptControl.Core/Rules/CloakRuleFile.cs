@@ -8,7 +8,7 @@ public sealed record CloakRuleLine(CloakRule Rule) : RuleFileLine;
 /// <summary>
 /// A parsed cloaking_rules file: an ordered list of typed line-models
 /// (<see cref="CloakRuleLine"/> | <see cref="BlankLine"/> | <see cref="CommentLine"/> |
-/// <see cref="UnparsedLine"/>) plus the lint findings. Parsing replicates dnscrypt-proxy 2.1.16's
+/// <see cref="UnparsedLine"/>) plus the lint findings. Parsing replicates dnscrypt-proxy 2.1.21's
 /// shared loader spine (<see cref="RuleTextLines"/> — byte-exact BOM strip / LF split /
 /// <c>TrimAndStripInlineComments</c>) then <c>plugin_cloak.go</c> <c>loadRules</c>: a
 /// <c>FieldsFunc(unicode.IsSpace)</c> tokenize requiring EXACTLY TWO tokens, IP-vs-CNAME target by
@@ -19,8 +19,8 @@ public sealed record CloakRuleLine(CloakRule Rule) : RuleFileLine;
 /// <list type="number">
 ///   <item>a degenerate NAME pattern (<c>*</c>, <c>=</c>, <c>.</c>, <c>**</c>, empty-after-strip, a
 ///     glob <c>filepath.Match</c> rejects) — <c>Add</c> propagates the error → <c>Init</c> aborts;</item>
-///   <item>a RECURSIVE CNAME — a <c>=cname</c> target that itself matches a cloak name pattern in
-///     the file (a two-pass whole-file check via <see cref="CloakRule.PatternMatches"/>).</item>
+///   <item>a chain of CNAME targets that loops back to a previously visited rule. A matching
+///     rule with an address or an external name ends the chain.</item>
 /// </list>
 /// Per-line structural problems (a <c>&gt;2</c>-token line, a missing field) are the proxy's
 /// per-line skip-and-continue; they are still Errors here (the line is silently dropped otherwise).
@@ -46,7 +46,10 @@ public sealed class CloakRuleFile
     /// Parses <paramref name="text"/> into an ordered, typed line list plus lint findings. A
     /// <see langword="null"/> or empty input yields an empty file. Never throws.
     /// </summary>
-    public static CloakRuleFile Parse(string? text)
+    public static CloakRuleFile Parse(string? text) => Parse(text, createPtr: false);
+
+    /// <summary>Parses explicit rules with the effective cloak_ptr setting.</summary>
+    public static CloakRuleFile Parse(string? text, bool createPtr)
     {
         var lines = new List<RuleFileLine>();
         var findings = new List<RuleLintFinding>();
@@ -104,29 +107,9 @@ public sealed class CloakRuleFile
             accepted.Add((lineNumber, rule));
         }
 
-        // SECOND PASS — recursive-cloaking detection (FATAL start-blocker). For every CNAME target,
-        // if it matches ANY cloak name pattern in the file, the proxy aborts at startup. IP targets
-        // can never be recursive (they are not names). We only flag it via an Error finding
-        // (blocking save); the line stays a CloakRuleLine so its content round-trips verbatim
-        // (the user must fix the loop).
-        foreach (var (lineNumber, rule) in accepted)
+        if (CloakRuleLoops.Check(accepted, createPtr) is { } recursion)
         {
-            if (rule.IsIp)
-            {
-                continue;
-            }
-
-            foreach (var (_, other) in accepted)
-            {
-                if (CloakRule.PatternMatches(other.NamePattern, rule.Target))
-                {
-                    findings.Add(new RuleLintFinding(
-                        RuleLintSeverity.Error,
-                        lineNumber,
-                        $"recursive cloaking rule: target '{rule.Target}' matches cloak pattern '{other.NamePattern}' — the proxy would refuse to start"));
-                    break; // one finding per recursive line is enough
-                }
-            }
+            findings.Add(recursion);
         }
 
         // Re-sort findings by line number so callers see them in file order (the recursion pass

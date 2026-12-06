@@ -4,12 +4,13 @@ using DnsCryptControl.Core.Validation;
 using DnsCryptControl.UI.Models;
 using DnsCryptControl.UI.Services;
 using DnsCryptControl.UI.ViewModels;
+using DnsCryptControl.UI.Views;
 
 namespace DnsCryptControl.UI.Tests;
 
 /// <summary>
 /// E1: <see cref="ConfigurationViewModel"/> core — load the on-disk config through
-/// <see cref="IConfigFileService.Load"/>, project the REAL 118-entry
+/// <see cref="IConfigFileService.Load"/>, project the real
 /// <see cref="ConfigCatalog"/> into curated sections (A4 <c>Group</c>), mark
 /// raw-only entries (P5b-E3: <c>Table</c>-typed OR under a dynamic section), and keep
 /// BOTH editor views projections of ONE <c>TomlConfigDocument</c> (IC-1). Pure-POCO
@@ -45,10 +46,11 @@ public class ConfigurationViewModelTests
         "skip_incompatible = false\n";
 
     // OPSEC-clean AND schema-clean: netprobe_timeout 0 + ignore_system_dns true satisfy
-    // both KillSwitchCritical rules; bootstrap/listen/netprobe_address absent = safe.
+    // the critical rules; an explicit loopback bootstrap avoids the upstream plaintext default.
     private const string SafeToml =
         "netprobe_timeout = 0\n" +
         "ignore_system_dns = true\n" +
+        "bootstrap_resolvers = ['127.0.0.1:53']\n" +
         "cache_size = 4096\n";
 
     // Parses fine as TOML but fails SCHEMA validation: a Bool key with a String value
@@ -182,8 +184,16 @@ public class ConfigurationViewModelTests
         public ProtectionIntent Read() => Intent;
     }
 
-    private sealed class FakeConfigFileService : IConfigFileService
+    private sealed class FakeConfigFileService : IConfigFileService, IConfigApplyRecovery
     {
+        public ConfigSaveOutcome Receipt { get; set; } = new(ConfigSaveOutcomeKind.Unknown, null);
+        public List<Guid> Restores { get; } = new();
+        public Task<ConfigSaveOutcome> CheckApplyAsync(Guid? id, CancellationToken ct) => Task.FromResult(Receipt);
+        public Task<ConfigSaveOutcome> RestoreApplyAsync(Guid id, CancellationToken ct)
+        {
+            Restores.Add(id);
+            return Task.FromResult(Receipt);
+        }
         public ConfigLoadResult NextLoad { get; set; } = ConfigLoadResult.Fail("unscripted Load");
         public int LoadCalls { get; private set; }
 
@@ -238,6 +248,45 @@ public class ConfigurationViewModelTests
 
     private static SettingEntryViewModel Entry(ConfigurationViewModel vm, string keyPath) =>
         vm.Sections.SelectMany(s => s.Entries).Single(e => e.KeyPath == keyPath);
+
+    [Theory]
+    [InlineData("pqdnscrypt", true)]
+    [InlineData("doh_check_cert_hashes_on_connect", false)]
+    public async Task certificate_switch_shows_engine_default_then_saves_and_reloads_an_override(string key, bool engineDefault)
+    {
+        const string servers = "server_names = ['quad9-doh-ip4-port443-filter-pri'] # chosen resolver\n";
+        var (vm, file, _) = await LoadedAsync(SafeToml + servers, TestDebounce);
+        var entry = Entry(vm, key);
+        Assert.Equal("Certificates & TLS", entry.Group);
+        Assert.Equal(SettingValueType.Bool, entry.ValueType);
+        Assert.False(entry.IsRawOnly);
+        Assert.False(entry.IsSet);
+        Assert.Equal(engineDefault, entry.EffectiveBool);
+        Assert.False(vm.IsDirty);
+
+        Assert.True(StructuredEditCommit.TryPrepareBool(entry, !engineDefault, out var value));
+        vm.ApplyEdit(entry, value);
+        await vm.PendingValidation;
+        Assert.Empty(vm.ValidationIssues);
+        ScriptAppliedSave(file, new string('b', 64));
+        await vm.SaveAndApplyCommand.ExecuteAsync(null);
+
+        var saved = Assert.Single(file.SaveCalls).Text;
+        Assert.Contains(servers, saved, StringComparison.Ordinal);
+        Assert.Contains(key + " = " + (engineDefault ? "false" : "true"), saved, StringComparison.Ordinal);
+        var reloaded = Entry(vm, key);
+        Assert.True(reloaded.IsSet);
+        Assert.Equal(!engineDefault, reloaded.EffectiveBool);
+        Assert.False(vm.IsDirty);
+    }
+
+    [Fact]
+    public async Task search_by_post_quantum_dnscrypt_finds_the_editable_setting()
+    {
+        var (vm, _, _) = await LoadedAsync(SafeToml);
+        vm.FilterText = "Post-quantum DNSCrypt";
+        Assert.Contains(vm.VisibleSections.SelectMany(s => s.VisibleEntries), e => e.KeyPath == "pqdnscrypt");
+    }
 
     // ------------------------------------------------------------- cycle 1: load
 
@@ -1348,6 +1397,8 @@ public class ConfigurationViewModelTests
     [InlineData(ConfigSaveOutcomeKind.Applied)]
     [InlineData(ConfigSaveOutcomeKind.RestartFailed)]
     [InlineData(ConfigSaveOutcomeKind.ProxyRejected)]
+    [InlineData(ConfigSaveOutcomeKind.Restored)]
+    [InlineData(ConfigSaveOutcomeKind.RestoredUnverified)]
     public async Task edit_made_while_a_save_is_in_flight_survives_the_outcome(ConfigSaveOutcomeKind kind)
     {
         var (vm, file, _) = await LoadedAsync(SafeToml);
@@ -1365,13 +1416,45 @@ public class ConfigurationViewModelTests
         vm.RawText = midFlightEdit; // typed in the in-flight window
         var loadsBefore = file.LoadCalls;
 
-        held.SetResult(new ConfigSaveOutcome(kind, "went wrong (or right)"));
+        var effectiveSha = new string('d', 64);
+        held.SetResult(new ConfigSaveOutcome(kind, "went wrong (or right)", effectiveSha));
         await save;
 
+        if (kind is ConfigSaveOutcomeKind.Applied or ConfigSaveOutcomeKind.Restored or ConfigSaveOutcomeKind.RestoredUnverified)
+            Assert.Equal(effectiveSha, vm.BaseSha256);
         Assert.Equal(midFlightEdit, vm.RawText);       // never clobbered by a reload
         Assert.True(vm.IsDirty);                       // never orphaned — still saveable
         Assert.Equal(loadsBefore, file.LoadCalls);     // the reload was SKIPPED, not survived by luck
         Assert.False(vm.IsBusy);
+    }
+
+    [Fact]
+    public async Task Recovery_only_restores_the_reviewed_ID_after_confirmation_and_never_replays_on_a_lost_reply()
+    {
+        var (vm, file, _) = await LoadedAsync(SafeToml);
+        vm.RawText = SafeEditedToml;
+        var id = Guid.NewGuid();
+        file.Receipt = new(ConfigSaveOutcomeKind.RecoveryRequired, "Helper needs recovery.", OperationId: id);
+        await vm.CheckReceiptCommand.ExecuteAsync(null);
+        Assert.Equal(id.ToString(), vm.ReceiptId);
+        Assert.True(vm.OfferRestore);
+        Assert.False(vm.RestoreReceiptCommand.CanExecute(null));
+        vm.ConfirmRestore = true;
+        vm.ReceiptId = Guid.NewGuid().ToString();
+        Assert.False(vm.RestoreReceiptCommand.CanExecute(null));
+        Assert.Empty(file.Restores);
+
+        vm.ReceiptId = id.ToString();
+        await vm.CheckReceiptCommand.ExecuteAsync(null);
+        vm.ConfirmRestore = true;
+        file.Receipt = new(ConfigSaveOutcomeKind.Unknown, "Reply lost.", OperationId: id);
+        await vm.RestoreReceiptCommand.ExecuteAsync(null);
+        Assert.Equal(id, Assert.Single(file.Restores));
+        Assert.False(vm.RestoreReceiptCommand.CanExecute(null));
+        Assert.False(vm.OfferRestore);
+        Assert.Equal(SafeEditedToml, vm.RawText);
+        Assert.True(vm.IsDirty);
+        Assert.Empty(file.SaveCalls);
     }
 
     /// <summary>The "saved" notice is TRANSIENT: the next edit clears it (a stale green

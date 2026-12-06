@@ -161,7 +161,7 @@ public class WindowsProxyServiceControllerTests
     }
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public void Install_Start_Stop_Uninstall_roundTrip()
     {
         if (!OperatingSystem.IsWindows()) return;

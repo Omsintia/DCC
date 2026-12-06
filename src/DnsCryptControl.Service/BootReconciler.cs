@@ -18,6 +18,7 @@ public sealed class BootReconciler
     private readonly IProxyServiceController _proxy;
     private readonly IConfigStore _configStore;
     private readonly ILogger<BootReconciler> _logger;
+    private readonly Func<bool, PlatformResult<bool>>? _reconcileApply;
 
     private static readonly Action<ILogger, Exception?> LogProtectionOff =
         LoggerMessage.Define(LogLevel.Information, new EventId(10, "BootProtectionOff"),
@@ -42,7 +43,8 @@ public sealed class BootReconciler
         ILeakMitigationPolicy leak,
         IProxyServiceController proxy,
         IConfigStore configStore,
-        ILogger<BootReconciler> logger)
+        ILogger<BootReconciler> logger,
+        Func<bool, PlatformResult<bool>>? reconcileApply = null)
     {
         ArgumentNullException.ThrowIfNull(stateStore);
         ArgumentNullException.ThrowIfNull(adapters);
@@ -58,14 +60,21 @@ public sealed class BootReconciler
         _proxy = proxy;
         _configStore = configStore;
         _logger = logger;
+        _reconcileApply = reconcileApply;
     }
 
     /// <summary>Reconcile persisted protection intent against current system state. Never throws.</summary>
     public void Reconcile()
     {
+        lock (_adapters.ProtectionTransitionLock) { ReconcileUnderLock(); }
+    }
+
+    private void ReconcileUnderLock()
+    {
         var state = _stateStore.Load();
         if (!state.ProtectionEnabled)
         {
+            RecoverApply(false);
             LogProtectionOff(_logger, null);
             return;
         }
@@ -89,8 +98,17 @@ public sealed class BootReconciler
         // without a cache the proxy start is a guaranteed FATAL under the off-53 config (the
         // fresh-install brick). Best-effort like every boot step: a seed failure is logged, and the
         // proxy start below then reports its own failure. (c) Never RestoreDns here — that would leak.
+        if (RecoverApply(true)) return;
         Record("EnsureDefaultSourceCaches", _configStore.EnsureDefaultSourceCaches());
         Record("Start(proxy)", _proxy.Start());
+    }
+
+    private bool RecoverApply(bool protectedNow)
+    {
+        if (_reconcileApply is null) return false;
+        var recovery = _reconcileApply(protectedNow);
+        if (!recovery.Success) LogStepFailed(_logger, "Recover pending apply", recovery.Message ?? "Recovery required", null);
+        return !recovery.Success || recovery.Value;
     }
 
     private void Record(string step, PlatformResult result)

@@ -120,11 +120,16 @@ public sealed class IpRuleFamilyCodec : IRuleFamilyCodec
 /// <summary>Codec over the A3 cloaking_rules parser (<see cref="CloakRuleFile"/>).</summary>
 public sealed class CloakRuleFamilyCodec : IRuleFamilyCodec
 {
+    private readonly Func<bool> _createPtr;
+
+    public CloakRuleFamilyCodec() : this(static () => false) { }
+    internal CloakRuleFamilyCodec(Func<bool> createPtr) => _createPtr = createPtr;
+
     public RuleFileKind Kind => RuleFileKind.Cloaking;
 
     public RuleParseResult Parse(string? text)
     {
-        var file = CloakRuleFile.Parse(text);
+        var file = CloakRuleFile.Parse(text, _createPtr());
         var whole = file.Serialize();
         return RuleRowProjection.Build(file.Lines, RuleRowProjection.SplitLines(whole), whole, file.Findings);
     }

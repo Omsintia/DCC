@@ -8,6 +8,25 @@ namespace DnsCryptControl.Ipc.Tests;
 public class IpcSerializerTests
 {
     [Fact]
+    public void Requests_require_an_explicit_command_and_security_switches()
+    {
+        Assert.Null(IpcSerializer.DeserializeRequest("{}"));
+        Assert.Null(IpcSerializer.DeserializePayload<SetTogglePayload>("{}"));
+        Assert.Null(IpcSerializer.DeserializePayload<EnableProtectionPayload>("{}"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Both_explicit_security_switch_values_round_trip(bool enabled)
+    {
+        var toggle = new SetTogglePayload(enabled);
+        Assert.Equal(toggle, IpcSerializer.DeserializePayload<SetTogglePayload>(IpcSerializer.SerializePayload(toggle)));
+        var protection = new EnableProtectionPayload(enabled);
+        Assert.Equal(protection, IpcSerializer.DeserializePayload<EnableProtectionPayload>(IpcSerializer.SerializePayload(protection)));
+    }
+
+    [Fact]
     public void Request_roundTrips()
     {
         var req = new IpcRequest(IpcCommandType.WriteConfig, "{\"TomlText\":\"max_clients = 1\"}");

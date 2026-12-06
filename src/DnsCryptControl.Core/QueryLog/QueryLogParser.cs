@@ -3,7 +3,7 @@ using System.Globalization;
 namespace DnsCryptControl.Core.QueryLog;
 
 /// <summary>
-/// The ground-truth parser for the dnscrypt-proxy 2.1.16 TSV query log (VM spikes 501/502). Pure,
+/// The ground-truth parser for the dnscrypt-proxy 2.1.20 TSV query log (PluginQueryLog.Eval; layout unchanged from VM spikes 501/502). Pure,
 /// total, and lenient in the same spirit as the Phase 5d rule parsers: a malformed or short line is
 /// SKIPPED (returns <see langword="null"/>), never fatal, and no method throws. The proxy writes one
 /// tab-separated line per query:

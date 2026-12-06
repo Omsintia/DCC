@@ -1,8 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using DnsCryptControl.Platform;
 using DnsCryptControl.Service;
+using DnsCryptControl.Service.State;
+using DnsCryptControl.Service.Windows;
 using Xunit;
 
 namespace DnsCryptControl.Service.Tests;
@@ -17,6 +22,15 @@ public class ProtectionOrchestratorTests
 
     private sealed class FakeAdapters : IDnsAdapterConfigurator
     {
+        private readonly object _transition = new();
+        public Action? OnTransitionRequested { get; set; }
+        public object ProtectionTransitionLock
+        {
+            get { OnTransitionRequested?.Invoke(); return _transition; }
+        }
+        public bool ConflictBeforeEnable { get; set; }
+        public PlatformResult ValidateBeforeEnable() => ConflictBeforeEnable
+            ? PlatformResult.Fail(PlatformErrorKind.Conflict, "pending DNS has changed") : PlatformResult.Ok();
         public List<string> Calls { get; } = new();
         public List<string>? Order { get; set; }
         public PlatformErrorKind? FailApply { get; set; }
@@ -116,8 +130,10 @@ public class ProtectionOrchestratorTests
         {
             Calls.Add(nameof(DisableProtection));
             Order?.Add($"Writer.{nameof(DisableProtection)}");
-            return PlatformResult.Ok();
+            return ClearIntent?.Invoke() ?? PlatformResult.Ok();
         }
+
+        public Func<PlatformResult>? ClearIntent { get; set; }
 
         public PlatformResult SetKillSwitchEnabled(bool enabled) { Calls.Add($"{nameof(SetKillSwitchEnabled)}({enabled})"); return PlatformResult.Ok(); }
         public PlatformResult SetLeakMitigationsEnabled(bool enabled) { Calls.Add($"{nameof(SetLeakMitigationsEnabled)}({enabled})"); return PlatformResult.Ok(); }
@@ -175,6 +191,45 @@ public class ProtectionOrchestratorTests
     }
 
     // ── Enable: ordering ──────────────────────────────────────────────────────
+
+    [Fact]
+    public void enable_rejects_prior_conflict_before_persisting_intent_or_touching_os()
+    {
+        var rig = new Rig();
+        rig.Adapters.ConflictBeforeEnable = true;
+        Assert.Equal(PlatformErrorKind.Conflict, rig.Build().EnableProtection(true).Error);
+        Assert.Empty(rig.Order);
+    }
+
+    [Fact]
+    public async Task watcher_arriving_during_disable_reads_cleared_intent_before_any_reassert()
+    {
+        var root = Directory.CreateTempSubdirectory("dcc-intent-");
+        try
+        {
+            var rig = new Rig();
+            var intent = new ProtectionStateStore(Path.Combine(root.FullName, "protection.json"));
+            intent.Save(new(true, false, false));
+            var writer = new ProtectionStateWriter(intent);
+            using var watcher = new NetworkChangeWatcher(rig.Adapters, intent, NullLogger<NetworkChangeWatcher>.Instance,
+                SystemDebounceTimer.Create, registerNativeWatches: false);
+            using var requested = new ManualResetEventSlim();
+            Task? lateTick = null;
+            rig.Writer.ClearIntent = () =>
+            {
+                rig.Adapters.OnTransitionRequested = requested.Set;
+                lateTick = Task.Run(watcher.PerformReassert);
+                Assert.True(requested.Wait(TimeSpan.FromSeconds(5)), "Watcher did not reach the transition boundary");
+                return writer.DisableProtection();
+            };
+            Assert.True(rig.Build().DisableProtection().Success);
+            Assert.NotNull(lateTick);
+            await lateTick.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(intent.Load().ProtectionEnabled);
+            Assert.DoesNotContain(nameof(IDnsAdapterConfigurator.ReassertLoopback), rig.Adapters.Calls);
+        }
+        finally { root.Delete(recursive: true); }
+    }
 
     [Fact]
     public void enable_persists_intent_first_then_start_apply_mitigate()

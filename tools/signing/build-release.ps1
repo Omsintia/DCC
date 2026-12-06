@@ -27,7 +27,7 @@
 .PARAMETER Subject           Cert subject to sign with. Default 'CN=DnsCryptControl'.
 .PARAMETER OutDir            Release output dir. Default tools/signing/release (gitignored).
 .PARAMETER Runtime           RID. Default 'win-x64'.
-.PARAMETER FrameworkDependent  Publish framework-dependent (fast; needs .NET 8 on the target) instead of self-contained.
+.PARAMETER FrameworkDependent  Publish framework-dependent (fast; needs .NET 10 on the target) instead of self-contained.
 .PARAMETER FromWorkingTree   Build the current working tree (incl. uncommitted tracked changes) instead of HEAD.
 .PARAMETER TimestampUrl      RFC-3161 timestamp server (e.g. http://timestamp.digicert.com). Omitted by default
                              (offline-friendly), but untimestamped signatures expire with the cert - see the
@@ -119,10 +119,9 @@ try {
     $scArgs = if ($FrameworkDependent) { @('--no-self-contained') } else { @('--self-contained') }
 
     $targets = @(
-        @{ Name = 'helper'; Proj = 'src\DnsCryptControl.Service\DnsCryptControl.Service.csproj'; Exe = 'DnsCryptControl.Service.exe' },
-        @{ Name = 'ui';     Proj = 'src\DnsCryptControl.UI\DnsCryptControl.UI.csproj';           Exe = 'DnsCryptControl.UI.exe' }
+        @{ Name = 'helper'; Proj = 'src\DnsCryptControl.Service\DnsCryptControl.Service.csproj'; SignedFiles = @('DnsCryptControl.Service.exe') },
+        @{ Name = 'ui';     Proj = 'src\DnsCryptControl.UI\DnsCryptControl.UI.csproj'; SignedFiles = @('DnsCryptControl.UI.exe', 'DnsCryptControl.UI.dll') }
     )
-    $signed = @()
     foreach ($t in $targets) {
         $proj = Join-Path $buildTree $t.Proj
         $dest = Join-Path $OutDir $t.Name
@@ -132,25 +131,28 @@ try {
         # larger binary for that JIT work happening at build time.
         Invoke-Native -Title "Publishing $($t.Name) ($Runtime, $(if($FrameworkDependent){'framework-dependent'}else{'self-contained'}), R2R)" `
             -Exe $dotnet -Arguments (@('publish', $proj, '-c', 'Release', '-r', $Runtime, '-p:PublishReadyToRun=true', '--nologo', '-o', $dest) + $scArgs)
-        $exe = Join-Path $dest $t.Exe
-        if (-not (Test-Path $exe)) { throw "publish succeeded but $exe not found." }
-
         # --- 5. Sign + assert -----------------------------------------------------------------------
-        $signArgs = @{ FilePath = $exe; Certificate = $cert; HashAlgorithm = 'SHA256' }
-        if ($TimestampUrl) { $signArgs.TimestampServer = $TimestampUrl }
-        $sig = Set-AuthenticodeSignature @signArgs
-        $sigThumb = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { $null }
-        if ($sigThumb -ne $thumbprint) {
-            throw "Signing $($t.Exe) FAILED: signer thumbprint '$sigThumb' != expected '$thumbprint' (status $($sig.Status))."
+        foreach ($name in $t.SignedFiles) {
+            $image = Join-Path $dest $name
+            if (-not (Test-Path -LiteralPath $image -PathType Leaf)) { throw "Published image missing: $image" }
+            $signArgs = @{ FilePath = $image; Certificate = $cert; HashAlgorithm = 'SHA256' }
+            if ($TimestampUrl) { $signArgs.TimestampServer = $TimestampUrl }
+            $sig = Set-AuthenticodeSignature @signArgs
+            $sigThumb = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { $null }
+            if ($sigThumb -ne $thumbprint) {
+                throw "Signing $name failed: signer thumbprint '$sigThumb' != expected '$thumbprint' (status $($sig.Status))."
+            }
+            if ($sig.Status -eq 'Valid') { Write-Host "  signed ${name}: Valid" -ForegroundColor Green }
+            elseif ($sig.Status -eq 'UnknownError') { Write-Host "  signed ${name}: expected signer, certificate is not trusted locally" -ForegroundColor DarkYellow }
+            else { throw "Signing $name produced status '$($sig.Status)': $($sig.StatusMessage)" }
         }
-        if ($sig.Status -eq 'Valid') { Write-Host "  signed $($t.Exe): Valid" -ForegroundColor Green }
-        elseif ($sig.Status -eq 'UnknownError') { Write-Host "  signed $($t.Exe): signature OK (cert not chain-trusted on this machine; end users trust it via the installer)" -ForegroundColor DarkYellow }
-        else { throw "Signing $($t.Exe) produced an unexpected status '$($sig.Status)': $($sig.StatusMessage)" }
-        $signed += $exe
     }
 
     # --- 6. Public cert + SHA256SUMS --------------------------------------------------------------
     Copy-Item $cerPath (Join-Path $OutDir 'DnsCryptControl-Release.cer') -Force   # asserted present + matching above
+    $tree = (& git -C $repoRoot rev-parse "$ref^{tree}") | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0 -or $tree -notmatch '^[0-9a-f]{40,64}$') { throw 'Could not identify the release source tree.' }
+    Set-Content -LiteralPath (Join-Path $OutDir 'source-tree.txt') -Value $tree -Encoding ASCII
     # make-sha256sums is pure PowerShell (no native call) so it never sets $LASTEXITCODE; it runs under
     # $ErrorActionPreference='Stop' and THROWS on failure, which propagates here. Do NOT gate on $LASTEXITCODE
     # (it would read a stale value from the last dotnet publish).

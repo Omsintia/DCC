@@ -12,7 +12,7 @@ namespace DnsCryptControl.Fuzzing.Properties;
 /// on). It has no coverage today. Over the full 10-field config space against a fixed, diverse entry set
 /// (DoH / ODoH-target / relay / DoT), the invariants: (1) TOTALITY - Evaluate never throws; (2) DETERMINISM;
 /// (3) the critical guard <c>IsZeroPool == (EffectiveCount == 0)</c>; (4) <c>EffectiveCount</c> equals the
-/// distinct-name-deduped (last-write-wins) count of included non-relay servers; (5) IsManual consistency;
+/// distinct-name count of included non-relay servers; (5) IsManual consistency;
 /// (6) relays are never counted as pool servers. A Go differential of updateRegisteredServers is a documented
 /// follow-up (it is deeply entangled with the proxy Config/state). See
 /// the fuzzing design notes.
@@ -82,11 +82,9 @@ public class ServerSelectionProperties
             // The critical guard: zero-pool iff no server is effectively live.
             if (r1.Pool.IsZeroPool != (r1.Pool.EffectiveCount == 0)) return false;
 
-            // EffectiveCount == distinct included non-relay names, deduped last-write-wins (a later same-name
-            // entry's stamp is authoritative) - the exact anti-false-safe the pool count exists for.
-            var lastByName = new Dictionary<string, ServerEvaluation>(System.StringComparer.Ordinal);
-            foreach (var ev in r1.Evaluations) lastByName[ev.Entry.Name] = ev;
-            var included = lastByName.Values.Count(ev => ev.IsIncludedServer);
+            // Only entries admitted to the upstream registry can update a duplicate.
+            var included = r1.Evaluations.Where(ev => ev.IsIncludedServer).Select(ev => ev.Entry.Name)
+                .Distinct(System.StringComparer.Ordinal).Count();
             if (r1.Pool.EffectiveCount != included) return false;
 
             // A relay is never a pool server.
@@ -96,7 +94,7 @@ public class ServerSelectionProperties
             // every INCLUDED non-relay server's name must be one the user pinned in server_names - otherwise
             // an unpinned server slipped into the pool.
             if (cfg.ServerNames.Count > 0
-                && r1.Evaluations.Any(ev => ev.IsIncludedServer && !cfg.ServerNames.Contains(ev.Entry.Name)))
+                && r1.Evaluations.Any(ev => ev.IsIncludedServer && !cfg.ServerNames.Contains(ev.Entry.Name, System.StringComparer.OrdinalIgnoreCase)))
                 return false;
 
             return true;

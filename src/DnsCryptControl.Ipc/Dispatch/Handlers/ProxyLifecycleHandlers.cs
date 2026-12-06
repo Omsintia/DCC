@@ -45,7 +45,7 @@ public sealed class StopProxyHandler : ProxyLifecycleHandlerBase
 {
     public StopProxyHandler(IProxyServiceController proxy) : base(proxy) { }
     public override IpcCommandType Command => IpcCommandType.StopProxy;
-    protected override PlatformResult Execute() => Proxy.Stop();
+    protected override PlatformResult Execute() => Proxy.StopByUser();
 }
 
 public sealed class RestartProxyHandler : ProxyLifecycleHandlerBase

@@ -4,8 +4,7 @@ using System.Linq;
 namespace DnsCryptControl.Core.Schema;
 
 /// <summary>
-/// The complete catalog of dnscrypt-proxy configuration keys (v2.1.16 / master),
-/// transcribed from the design spec's Appendix A. The structured editor and the
+/// Catalog of dnscrypt-proxy 2.1.21 configuration keys. The structured editor and the
 /// validator are both generated from this single source of truth so they cannot
 /// drift from the real binary.
 /// The comment banners below are the source of truth for the curated display
@@ -35,7 +34,7 @@ public static class ConfigCatalog
             Friendly: "Allow servers reached over regular IPv4 internet addresses. Leave this on unless your network is IPv6-only."),
         new("ipv6_servers", "", SettingValueType.Bool, "false", "Use servers reachable over IPv6.", "Server selection",
             Friendly: "Allow servers reached over IPv6 internet addresses. Only turn this on if your connection really has IPv6, otherwise those servers are unreachable and only waste time."),
-        new("dnscrypt_servers", "", SettingValueType.Bool, "true", "Use DNSCrypt-protocol servers.", "Server selection",
+        new("dnscrypt_servers", "", SettingValueType.Bool, "true", "Allow DNSCrypt servers, including those that support post-quantum key exchange.", "Server selection",
             Friendly: "Allow servers that encrypt your DNS traffic with the DNSCrypt method. Keeping both this kind and the DNS-over-HTTPS kind switched on gives the proxy the widest choice of servers."),
         new("doh_servers", "", SettingValueType.Bool, "true", "Use DNS-over-HTTPS servers.", "Server selection",
             Friendly: "Allow servers that encrypt your DNS inside ordinary secure web traffic (HTTPS). Because it looks like normal browsing, it often keeps working on networks that interfere with other kinds of DNS."),
@@ -105,22 +104,28 @@ public static class ConfigCatalog
             Friendly: "Skips checking the validity dates on server certificates — meant only for devices whose clock may be wrong at startup. Leave this off: the date check helps protect you from stale or replayed credentials."),
         new("dnscrypt_ephemeral_keys", "", SettingValueType.Bool, "false", "Generate a new keypair for every DNSCrypt query.", "Certificates & TLS",
             Friendly: "Uses a brand-new encryption key for every single query sent to DNSCrypt servers, so separate queries cannot be linked together by the key. Better privacy, but noticeably more processor work."),
+        new("pqdnscrypt", "", SettingValueType.Bool, "true", "Allows X-Wing key exchange when dnscrypt-proxy selects a compatible DNSCrypt certificate. DoH and ODoH use separate protocols.", "Certificates & TLS",
+            Friendly: "A compatible DNSCrypt server can help keep today's queries private against future quantum computers. This switch allows that protection. Actual use depends on the server and its certificate. Choose your servers in Resolvers.",
+            DisplayName: "Post-quantum DNSCrypt"),
         new("tls_disable_session_tickets", "", SettingValueType.Bool, "false", "Disable TLS session tickets for better forward secrecy.", "Certificates & TLS",
             Friendly: "Makes every secure connection to a DNS-over-HTTPS server start completely fresh instead of resuming from saved session data, so separate connections are harder to link to you. Slightly better privacy, slightly slower reconnections."),
+        new("doh_check_cert_hashes_on_connect", "", SettingValueType.Bool, "false", "Check the certificate hashes in a DoH server's stamp on each new connection. By default, checks run at startup and certificate refresh.", "Certificates & TLS",
+            Friendly: "Double-checks the server's identity each time the proxy connects if the server lists certificate fingerprints. If the certificate changes before the fingerprints are updated, that server can become unavailable.",
+            DisplayName: "Recheck DoH certificate hashes"),
         new("tls_prefer_rsa", "", SettingValueType.Bool, "false", "Prefer RSA cipher suites over ECDSA.", "Certificates & TLS",
             Friendly: "Prefers an older, widely supported style of encryption key when securing connections. Rarely needed — it can ease the load on very slow devices, but it may not work with every server."),
-        new("tls_cipher_suite", "", SettingValueType.StringArray, "unset", "Explicit list of TLS 1.3 cipher suite IDs (struct only, not in example).", "Certificates & TLS",
+        new("tls_cipher_suite", "", SettingValueType.UInt16Array, "unset", "TLS cipher suite IDs as integers from 0 to 65535.", "Certificates & TLS",
             Friendly: "Restricts which encryption methods the proxy will agree to when securing connections, listed by numeric ID. Advanced and rarely needed — leave unset and the proxy picks safe options automatically."),
         new("tls_key_log_file", "", SettingValueType.String, "unset", "Log TLS session keys for Wireshark decryption (debug only — never in production).", "Certificates & TLS",
             Friendly: "Saves the secret keys of encrypted connections to a file so a debugging tool can decode the captured traffic. Anyone who obtains that file can read your DNS traffic — leave it unset outside of short debugging sessions."),
 
         // ---- Connectivity: startup & network ----
-        new("bootstrap_resolvers", "", SettingValueType.StringArray, "['9.9.9.11:53','8.8.8.8:53']", "Plaintext DNS resolvers used to bootstrap before encrypted DNS is available.", "Connectivity",
+        new("bootstrap_resolvers", "", SettingValueType.StringArray, "['8.8.8.8:53']", "Omitting this key uses 8.8.8.8:53. The upstream example explicitly configures 8.8.8.8:53 and 1.1.1.1:53.", "Connectivity",
             Friendly: "Ordinary DNS servers used only for a few startup chores — such as finding hostname-based encrypted servers (like ODoH) in the first place — never for your normal lookups. To make those work with the kill switch on, this app uses a single loopback entry (127.0.0.1:53) so the lookup goes through the proxy itself and stays encrypted. The app flags only entries pointing at a REMOTE server on the unencrypted port (53), because the kill switch blocks plain DNS there and the proxy would get stranded; a loopback (127.0.0.1) entry is fine."),
         new("ignore_system_dns", "", SettingValueType.Bool, "true", "Ignore the system DNS resolvers and only use bootstrap_resolvers for bootstrapping. (example default true; code default false)", "Connectivity",
             Friendly: "Stops the proxy from ever falling back to the DNS servers the network handed out for its own internal startup lookups, keeping even those on servers you chose. This app expects it to stay on: turned off, those lookups could travel unencrypted through servers you never picked."),
-        new("netprobe_address", "", SettingValueType.String, "'9.9.9.9:53'", "Address probed at startup to check network connectivity.", "Connectivity",
-            Friendly: "An address the proxy briefly contacts at startup just to confirm the network is up — nothing meaningful is sent to it. Avoid pointing it at an address on your own machine."),
+        new("netprobe_address", "", SettingValueType.String, "first bootstrap resolver, otherwise '8.8.8.8:53'", "An empty or omitted value uses the first effective bootstrap resolver, or 8.8.8.8:53 when the list is empty. An explicit value can contain comma-separated endpoints such as '8.8.8.8:53,[2001:4860:4860::8888]:53'.", "Connectivity",
+            Friendly: "When the startup check is enabled, the proxy tries these addresses to see whether it can reach the network. Enter addresses outside this PC. As soon as one works, startup continues."),
         new("netprobe_timeout", "", SettingValueType.Long, "60", "Timeout in seconds for the network probe at startup.", "Connectivity",
             Friendly: "How long, in seconds, to wait at startup for the network to come up before carrying on anyway; 0 skips the check entirely. This app expects 0, because the check sends a plain unencrypted test packet that the app's optional kill switch blocks — which would leave the proxy stuck waiting."),
         new("offline_mode", "", SettingValueType.Bool, "false", "Operate in offline mode, only serving from cache without any upstream queries.", "Connectivity",
@@ -258,11 +263,11 @@ public static class ConfigCatalog
         // ---- Anonymized DNS: [anonymized_dns] ----
         // routes is an ARRAY of inline tables ([ { server_name=.., via=[..] } ]) — TableArray, not Table.
         // (Live VM run: typed Table, the helper's ConfigValidator rejected every AnonDNS save as invalid.)
-        new("anonymized_dns.routes", "anonymized_dns", SettingValueType.TableArray, "unset", "Route map: each entry specifies a server_name (or '*') and via[] relays to use.", "Anonymized DNS",
+        new("anonymized_dns.routes", "anonymized_dns", SettingValueType.TableArray, "unset", "Each route specifies server_name (or '*') and via relays. For automatic DNSCrypt relay selection from multiple candidates, the proxy compares addresses in the server's IP family. ODoH uses its own relay pool.", "Anonymized DNS",
             Friendly: "Rules that send your DNS questions through a relay on the way to the chosen server, so no single party on that route sees both who you are and what you asked. Each rule names one server (or all of them) and the relays to pass through; servers without a working route are still contacted directly unless the skip setting below is on."),
         new("anonymized_dns.skip_incompatible", "anonymized_dns", SettingValueType.Bool, "false", "Skip resolvers incompatible with anonymization rather than using them directly.", "Anonymized DNS",
             Friendly: "When a chosen server cannot work through a relay, skip that server entirely instead of quietly contacting it directly. Turning this on keeps your address from leaking to such servers, at the cost of fewer usable servers."),
-        new("anonymized_dns.direct_cert_fallback", "anonymized_dns", SettingValueType.Bool, "true", "Fall back to a direct connection when retrieving certificates if all relays fail. (code default true; example default false)", "Anonymized DNS",
+        new("anonymized_dns.direct_cert_fallback", "anonymized_dns", SettingValueType.Bool, "true", "Allow a direct certificate fetch if the resolver certificate cannot be retrieved through its relays.", "Anonymized DNS",
             Friendly: "If a server's identity data cannot be fetched through any relay, allow one direct connection just to fetch it; your actual DNS questions still travel through the relays. Turning this off is stricter but can leave some servers unusable."),
 
         // ---- Connectivity: [dns64] ----
@@ -292,7 +297,7 @@ public static class ConfigCatalog
             Friendly: "The private key that pairs with the certificate above; the status page needs both files before it can serve encrypted connections."),
         new("monitoring_ui.enable_query_log", "monitoring_ui", SettingValueType.Bool, "false", "Enable query logging in the monitoring UI (code default false; example default true).", "Monitoring",
             Friendly: "Shows a list of recent DNS lookups on the status page. Anyone who can open that page then sees what was looked up, so weigh the convenience against the privacy cost."),
-        new("monitoring_ui.privacy_level", "monitoring_ui", SettingValueType.Long, "2", "Query log privacy level: 0=all, 1=anonymize IPs, 2=aggregate only (code default 2; example default 1).", "Monitoring",
+        new("monitoring_ui.privacy_level", "monitoring_ui", SettingValueType.Long, "2", "Query log privacy levels are 0 (full), 1 (anonymized IPs) and 2 (aggregate only). The upstream example explicitly sets 1.", "Monitoring",
             Friendly: "How much lookup detail the status page reveals: 0 shows everything including which device asked, 1 hides the device addresses, and 2 shows only overall totals. Higher numbers give more privacy."),
         new("monitoring_ui.max_query_log_entries", "monitoring_ui", SettingValueType.Long, "100", "Maximum number of query log entries kept in the monitoring UI.", "Monitoring",
             Friendly: "How many recent lookups the status page keeps in memory at once; the oldest entries are dropped as new ones arrive."),
@@ -309,7 +314,7 @@ public static class ConfigCatalog
             Friendly: "Lets you add DNS servers by hand instead of relying on the downloaded server lists. Each entry needs the server's stamp: a single piece of text starting with sdns:// that packs the address and connection details into one line."),
 
         // ---- Deprecated / legacy (still parsed; warn + migrate — grouped beside their replacements) ----
-        new("fallback_resolvers", "", SettingValueType.StringArray, "deprecated", "Legacy alias for bootstrap_resolvers.", "Connectivity", Deprecated: true, ReplacedBy: "bootstrap_resolvers",
+        new("fallback_resolvers", "", SettingValueType.StringArray, "deprecated", "Legacy bootstrap list used only when bootstrap_resolvers is explicitly empty. An omitted bootstrap_resolvers retains its compiled default.", "Connectivity", Deprecated: true, ReplacedBy: "bootstrap_resolvers",
             Friendly: "This is the old name for the list of plain startup DNS servers, kept only so older config files still work. It has been replaced by bootstrap_resolvers — set that instead."),
         new("cache_neg_ttl", "", SettingValueType.Long, "deprecated", "Legacy single-value negative TTL; replaced by cache_neg_min_ttl and cache_neg_max_ttl.", "Cache", Deprecated: true, ReplacedBy: "cache_neg_min_ttl",
             Friendly: "This is the old name for the single 'remember that a name does not exist' time, kept only for older configuration files. Use the newer pair instead: cache_neg_min_ttl and cache_neg_max_ttl."),

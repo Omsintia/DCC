@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.Versioning;
 using DnsCryptControl.Platform;
 using DnsCryptControl.Platform.Diagnostics;
@@ -10,9 +11,9 @@ using Microsoft.Win32;
 
 namespace DnsCryptControl.Service.Windows;
 
-/// <summary>Live, read-only DNS-leak self-check. Implements IDnsProbeInputs with managed BCL only
-/// (IPGlobalProperties listeners, a Connect-pinned UDP query, NetworkInterface DNS enumeration, registry
-/// reads via IRegistryRoot + reused kill-switch/browser-DoH presence) and composes them through the pure
+/// <summary>Live, read-only DNS-leak self-check. Implements IDnsProbeInputs with
+/// IPGlobalProperties listeners, a Connect-pinned UDP query, DNS enumeration and Windows IP bindings, registry
+/// reads via IRegistryRoot and reused kill-switch/browser-DoH presence, and composes them through the pure
 /// DiagnosticsEvaluator. Never mutates state. IC-1: uses the existing IRegistryRoot seam (not
 /// Microsoft.Win32.Registry directly) so the hardening-registry reads are unit-testable.</summary>
 [SupportedOSPlatform("windows")]
@@ -183,7 +184,7 @@ public sealed class WindowsDiagnosticsProbe : IDiagnosticsProbe, IDnsProbeInputs
     IReadOnlyList<AdapterObservation> IDnsProbeInputs.ObserveAdapters()
     {
         var result = new List<AdapterObservation>();
-        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        foreach (var (ni, bindings) in WindowsIpInterfaces.Observe())
         {
             if (ni.OperationalStatus != OperationalStatus.Up) continue;
             if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
@@ -192,17 +193,28 @@ public sealed class WindowsDiagnosticsProbe : IDiagnosticsProbe, IDnsProbeInputs
             foreach (var dns in ni.GetIPProperties().DnsAddresses)
                 servers.Add(dns);
 
-            var serverStrings = new List<string>(servers.Count);
-            foreach (var s in servers) serverStrings.Add(s.ToString());
-
-            result.Add(new AdapterObservation(
-                Name: ni.Name,
-                Description: ni.Description,
-                OperationalStatus: ni.OperationalStatus.ToString(),
-                DnsServers: serverStrings,
-                DnsAllLoopback: IsLoopbackDns(servers)));
+            var observation = ObserveAdapter(ni.Name, ni.Description, ni.OperationalStatus, bindings, servers);
+            if (observation is not null) result.Add(observation);
         }
         return result;
+    }
+
+    internal static AdapterObservation? ObserveAdapter(string name, string description, OperationalStatus status,
+        IpBindings bindings, IReadOnlyList<IPAddress> servers)
+    {
+        // An unbound NDIS filter cannot leak DNS on its own. Any reported DNS on an unbound
+        // row is contradictory evidence and must keep the verdict from turning green.
+        if (bindings == IpBindings.None && servers.Count == 0) return null;
+        // A DNS server on either transport can answer both A and AAAA queries, but at least
+        // one effective server must match an enabled family on this interface.
+        var hasBoundServer = servers.Any(server =>
+        {
+            var family = server.AddressFamily == AddressFamily.InterNetwork || server.IsIPv4MappedToIPv6
+                ? IpBindings.IPv4 : IpBindings.IPv6;
+            return (bindings & family) != 0;
+        });
+        return new AdapterObservation(name, description, status.ToString(),
+            servers.Select(server => server.ToString()).ToArray(), hasBoundServer && IsLoopbackDns(servers));
     }
 
     HardeningObservation IDnsProbeInputs.ObserveHardening()

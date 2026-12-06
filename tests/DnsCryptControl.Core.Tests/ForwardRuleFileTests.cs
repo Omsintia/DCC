@@ -7,7 +7,7 @@ namespace DnsCryptControl.Core.Tests;
 /// A4: <see cref="ForwardRuleFile"/> parses a forwarding_rules .txt into an ordered list of typed
 /// line-models (forward rule | blank | full-line comment | unparsed-with-lint) and serializes it
 /// back. The forwarding grammar (from <c>parseForwardFile</c> in <c>plugin_forward.go</c>, tag
-/// 2.1.16) splits each meaningful line on the FIRST whitespace only: field 1 = domain, field 2 =
+/// 2.1.20) splits each meaningful line on the FIRST whitespace only: field 1 = domain, field 2 =
 /// the ENTIRE trimmed remainder = a comma-separated server list.
 ///
 /// <para>
@@ -244,6 +244,57 @@ public class ForwardRuleFileTests
     }
 
     // ---------------------------------------------------------------- keywords (case-sensitive UPPER)
+
+    [Fact]
+    public void ProxyPrefix_applies_to_the_whole_list_and_survives_editing()
+    {
+        // dnscrypt-proxy 2.1.20, plugin_forward.go: parseForwardFile strips the prefix before splitting.
+        const string source = "EXAMPLE.org $PROXY:\t9.9.9.9, [2001:DB8::42]:5353 # lab\nlocal $DHCP";
+        const string expected = "example.org $PROXY:9.9.9.9:53,[2001:db8::42]:5353 # lab\nlocal $DHCP";
+        var file = ForwardRuleFile.Parse(source);
+        var rule = Assert.IsType<ForwardRuleLine>(file.Lines[0]).Rule;
+        Assert.Equal(new[] { "9.9.9.9:53", "[2001:db8::42]:5353" }, rule.Servers);
+        Assert.Empty(file.Findings);
+        Assert.Equal(expected, file.Serialize());
+        Assert.Equal(expected, ForwardRuleFile.Parse(expected).Serialize());
+    }
+
+    [Theory]
+    [InlineData("$PROXY:")]
+    [InlineData("$PROXY:9.9.9.9,$DHCP")]
+    [InlineData("$PROXY:$BOOTSTRAP,9.9.9.9")]
+    [InlineData("$PROXY:$RESOLVCONF:resolv.conf")]
+    [InlineData("9.9.9.9,$PROXY:1.1.1.1")]
+    [InlineData("$proxy:9.9.9.9")]
+    [InlineData("$PROXY:$PROXY:9.9.9.9")]
+    [InlineData("$PROXY:resolver.example")]
+    [InlineData("$PROXY:9.9.9.9,")]
+    [InlineData("$PROXY:[fe80::1%1]")]
+    [InlineData("$PROXY:010.0.0.1")]
+    [InlineData("$PROXY:[::1]:65536")]
+    public void ProxyPrefix_invalid_rules_remain_editable_with_a_line_error(string servers)
+    {
+        string source = "# header\nexample.org " + servers + " # fix";
+        var file = ForwardRuleFile.Parse(source);
+        Assert.IsType<UnparsedLine>(file.Lines[1]);
+        Assert.Contains(file.Findings, f => f.LineNumber == 2 && f.Severity == RuleLintSeverity.Error);
+        Assert.Equal(source, file.Serialize());
+        Assert.Equal(2, ForwardRuleFile.ValidateProxyRules(source, hasMainProxy: true)?.LineNumber);
+    }
+
+    [Fact]
+    public void Proxy_write_check_uses_the_server_field_only_and_reports_the_physical_line()
+    {
+        const string text = "\uFEFF# site $PROXY:1.1.1.1\r\n" +
+            "legacy $RESOLVCONF:C:/dns/$PROXY:resolvers\r\n" +
+            "$PROXY:site 127.0.0.1 # $PROXY:9.9.9.9\r\n" +
+            "site\t$PROXY:9.9.9.9\r\n";
+        var error = ForwardRuleFile.ValidateProxyRules(text, hasMainProxy: false);
+        Assert.NotNull(error);
+        Assert.Equal(4, error.LineNumber);
+        Assert.Contains("'proxy'", error.Message, StringComparison.Ordinal);
+        Assert.Null(ForwardRuleFile.ValidateProxyRules(text, hasMainProxy: true));
+    }
 
     [Fact]
     public void Parse_bootstrapKeyword_preservedUpper()

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using DnsCryptControl.Core.Sources;
 using DnsCryptControl.Core.Toml;
 
@@ -18,6 +19,7 @@ public sealed class ResolverListReader : IResolverListReader
     private readonly string _configFilePath;
     private readonly string _programDataDir;
     private readonly string _bundledSnapshotDir;
+    private readonly Dictionary<string, (string Text, ResolverListSnapshot Snapshot)> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="configFilePath">The dnscrypt-proxy.toml to read sources from (defaults to the real path).</param>
     /// <param name="programDataDir">The directory the proxy writes caches into (defaults to <see cref="UiPaths.ProgramDataDir"/>).</param>
@@ -34,8 +36,12 @@ public sealed class ResolverListReader : IResolverListReader
         var configText = TryReadAllText(_configFilePath);
         if (configText is null) return Array.Empty<ResolverListSnapshot>();
 
-        var doc = TomlConfigDocument.Parse(configText);
-        if (doc.HasErrors || !doc.TryGetSubTables("sources", out var sources))
+        return ReadAll(TomlConfigDocument.Parse(configText));
+    }
+
+    public IReadOnlyList<ResolverListSnapshot> ReadAll(TomlConfigDocument document)
+    {
+        if (document.HasErrors || !document.TryGetSubTables("sources", out var sources))
             return Array.Empty<ResolverListSnapshot>();
 
         var snapshots = new List<ResolverListSnapshot>(sources.Count);
@@ -55,29 +61,57 @@ public sealed class ResolverListReader : IResolverListReader
         var cachePath = UiPaths.ResolveCacheFile(cacheFileName, _programDataDir);
         if (cachePath is not null && File.Exists(cachePath))
         {
-            var text = TryReadShared(cachePath);
-            if (text is null)
-                return new ResolverListSnapshot(sourceName, prefix, ResolverListState.Unreadable, TryGetMtime(cachePath), null);
-
-            var parsed = ResolverListParser.Parse(text, prefix);
-            var state = parsed.WholeFileInvalid ? ResolverListState.ParseFailed : ResolverListState.Fresh;
-            return new ResolverListSnapshot(sourceName, prefix, state, TryGetMtime(cachePath), parsed);
+            return ReadSnapshot(cachePath, sourceName, prefix, ResolverListState.Fresh);
         }
 
         // No cache file — fall back to the bundled snapshot (F21) if one shipped.
         var bundledPath = UiPaths.ResolveCacheFile(cacheFileName, _bundledSnapshotDir);
         if (bundledPath is not null && File.Exists(bundledPath))
         {
-            var text = TryReadShared(bundledPath);
-            if (text is not null)
-            {
-                var parsed = ResolverListParser.Parse(text, prefix);
-                if (!parsed.WholeFileInvalid)
-                    return new ResolverListSnapshot(sourceName, prefix, ResolverListState.Bundled, TryGetMtime(bundledPath), parsed);
-            }
+            var snapshot = ReadSnapshot(bundledPath, sourceName, prefix, ResolverListState.Bundled);
+            if (snapshot.State == ResolverListState.Bundled) return snapshot;
         }
 
         return new ResolverListSnapshot(sourceName, prefix, ResolverListState.Missing, null, null);
+    }
+
+    private ResolverListSnapshot ReadSnapshot(string path, string name, string prefix, ResolverListState state)
+    {
+        // Reuse parsing on Dashboard polls. Verify the text through the open file each time:
+        // a refresh can replace the stamp with one of identical length and modification time.
+        lock (_cache)
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                var modified = new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero);
+                var length = file.Length;
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                if (_cache.TryGetValue(path, out var cached) && cached.Snapshot.SourceName == name &&
+                    cached.Snapshot.Prefix == prefix && cached.Snapshot.State == state && Matches(reader, cached.Text))
+                {
+                    return cached.Snapshot.LastCheckedUtc == modified ? cached.Snapshot : cached.Snapshot with { LastCheckedUtc = modified };
+                }
+                stream.Position = 0;
+                using var fresh = new StreamReader(stream, leaveOpen: true);
+                var text = ReadBounded(fresh);
+                var parsed = ResolverListParser.Parse(text, prefix);
+                var snapshot = new ResolverListSnapshot(name, prefix, parsed.WholeFileInvalid ? ResolverListState.ParseFailed : state, modified, parsed);
+                file.Refresh();
+                if (file.Exists && file.Length == length && file.LastWriteTimeUtc == modified.UtcDateTime)
+                {
+                    _cache.Remove(path);
+                    if (_cache.Count >= 64 || _cache.Values.Sum(v => v.Text.Length) + text.Length > 2 * ResolverListParser.MaxFileChars) _cache.Clear();
+                    _cache[path] = (text, snapshot);
+                    return snapshot;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            _cache.Remove(path);
+            return new ResolverListSnapshot(name, prefix, ResolverListState.Unreadable, null, null);
+        }
     }
 
     private static string? TryReadAllText(string path)
@@ -94,24 +128,29 @@ public sealed class ResolverListReader : IResolverListReader
         catch (UnauthorizedAccessException) { return null; }
     }
 
-    // Share ReadWrite | Delete: the proxy replaces the cache file (temp + rename/delete) during a
-    // refresh; without Delete sharing a concurrent read would throw.
-    private static string? TryReadShared(string path)
+    private static bool Matches(StreamReader reader, string expected)
     {
-        try
+        Span<char> buffer = stackalloc char[2048];
+        int pos = 0;
+        while (pos < expected.Length)
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(stream); // detects the BOM / decodes UTF-8
-            return reader.ReadToEnd();
+            int n = reader.Read(buffer[..Math.Min(buffer.Length, expected.Length - pos)]);
+            if (n == 0 || !expected.AsSpan(pos, n).SequenceEqual(buffer[..n])) return false;
+            pos += n;
         }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
+        return pos > ResolverListParser.MaxFileChars || reader.Peek() == -1;
     }
 
-    private static DateTimeOffset? TryGetMtime(string path)
+    private static string ReadBounded(StreamReader reader)
     {
-        try { return File.Exists(path) ? new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero) : null; }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
+        var result = new StringBuilder();
+        Span<char> buffer = stackalloc char[2048];
+        while (result.Length <= ResolverListParser.MaxFileChars)
+        {
+            int n = reader.Read(buffer[..Math.Min(buffer.Length, ResolverListParser.MaxFileChars + 1 - result.Length)]);
+            if (n == 0) break;
+            result.Append(buffer[..n]);
+        }
+        return result.ToString();
     }
 }

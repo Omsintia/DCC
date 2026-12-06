@@ -8,7 +8,7 @@ namespace DnsCryptControl.Service.Tests;
 [Trait("Category", "ManualIntegration")]
 public class WinVerifyTrustCallerVerifierTests
 {
-    [Fact]
+    [DisposableVmFact]
     public void SignedWindowsBinary_passesValidity_butFailsUnlessOnAllowList()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -16,10 +16,10 @@ public class WinVerifyTrustCallerVerifierTests
         // but its signer is NOT on our allow-list, so IsTrusted must be FALSE.
         var verifier = new WinVerifyTrustCallerVerifier(new SignerAllowList(new[] { "OUR_OWN_THUMBPRINT_PLACEHOLDER" }));
         var caller = new CallerIdentity(0, Environment.SystemDirectory + "\\notepad.exe");
-        Assert.False(verifier.IsTrusted(caller)); // valid signature, wrong signer
+        Assert.False(verifier.IsTrusted(caller)); // outside the installed UI directory
     }
 
-    [Fact]
+    [DisposableVmFact]
     public void UnsignedOrMissingFile_isNotTrusted()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -34,8 +34,8 @@ public class WinVerifyTrustCallerVerifierTests
     // binary with it, and sets DNSCC_SELFSIGN_EXE + DNSCC_SELFSIGN_THUMBPRINT. They skip (and so do
     // not assert) whenever those env vars are absent, i.e. in every normal/CI/headless run.
 
-    [Fact]
-    public void OurSignedBinary_onAllowList_isTrusted()
+    [DisposableVmFact]
+    public void Signed_fixture_has_an_allowed_signature_but_is_not_the_installed_UI()
     {
         if (!OperatingSystem.IsWindows()) return;
         var exe = Environment.GetEnvironmentVariable("DNSCC_SELFSIGN_EXE");
@@ -44,10 +44,12 @@ public class WinVerifyTrustCallerVerifierTests
             return; // self-sign step not run => skip
 
         var verifier = new WinVerifyTrustCallerVerifier(new SignerAllowList(new[] { thumbprint }));
-        Assert.True(verifier.IsTrusted(new CallerIdentity(0, exe))); // valid signature AND on allow-list => trusted
+        using var pin = System.IO.File.OpenRead(exe);
+        Assert.True(verifier.HasAllowedSignature(pin));
+        Assert.False(verifier.IsTrusted(new CallerIdentity(0, exe)));
     }
 
-    [Fact]
+    [DisposableVmFact]
     public void OurSignedBinary_notOnAllowList_isNotTrusted()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -59,6 +61,7 @@ public class WinVerifyTrustCallerVerifierTests
         // Same validly-signed binary, but an allow-list WITHOUT its thumbprint => valid signature, wrong signer.
         var verifier = new WinVerifyTrustCallerVerifier(
             new SignerAllowList(new[] { "0000000000000000000000000000000000000000" }));
-        Assert.False(verifier.IsTrusted(new CallerIdentity(0, exe)));
+        using var pin = System.IO.File.OpenRead(exe);
+        Assert.False(verifier.HasAllowedSignature(pin));
     }
 }

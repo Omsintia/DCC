@@ -1,10 +1,15 @@
 using System;
 using System.IO;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
+using DnsCryptControl.Ipc.Serialization;
 using DnsCryptControl.Platform;
 using DnsCryptControl.Service;
+using DnsCryptControl.Service.State;
 using DnsCryptControl.Service.Windows;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace DnsCryptControl.Service.Tests;
@@ -34,6 +39,76 @@ public class FileSystemConfigStoreTests : IDisposable
         var read = _store.ReadConfig();
         Assert.True(read.Success);
         Assert.Equal("max_clients = 1\n", read.Value);
+    }
+
+    [Fact]
+    public void WriteConfig_rejects_a_live_file_when_users_have_write_access()
+    {
+        const string original = "max_clients = 1\n";
+        Assert.True(_store.WriteConfig(original).Success);
+        var file = new FileInfo(_paths.ConfigFile);
+        var security = file.GetAccessControl(AccessControlSections.Access);
+        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        security.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.WriteData, AccessControlType.Allow));
+        file.SetAccessControl(security);
+
+        var result = _store.WriteConfig("max_clients = 2\n");
+
+        Assert.False(result.Success);
+        Assert.Equal(original, File.ReadAllText(_paths.ConfigFile));
+    }
+
+    [Fact]
+    public void CaptureObservation_rejectsAnOversizedConfigEvenWithLoggingEnabled()
+    {
+        Directory.CreateDirectory(_paths.BaseDir);
+        File.WriteAllText(_paths.ConfigFile, "[query_log]\nfile = 'query.log'\n#" +
+            new string('x', 2 * IpcSerializer.MaxBytes));
+        using var watcher = new DnsAttributionWatcher(NullLogger<DnsAttributionWatcher>.Instance,
+            startEtw: false, captureEnabled: false);
+
+        _store.ObserveQueryCapture(watcher.SetCaptureEnabled);
+        watcher.GetSince(0);
+
+        Assert.False(watcher.IsSessionRequested);
+    }
+
+    [Fact]
+    public void ConfigPublication_stopsCaptureAndRejectsDelayedWorkAcrossRestart()
+    {
+        using var watcher = new DnsAttributionWatcher(NullLogger<DnsAttributionWatcher>.Instance,
+            startEtw: false, captureEnabled: false);
+        _store.ObserveQueryCapture(watcher.SetCaptureEnabled);
+        Assert.Empty(watcher.GetSince(0).Records);
+        Assert.False(watcher.IsSessionRequested);
+
+        const string enabled = "[query_log]\nfile = 'query.log'\n";
+        Assert.True(_store.WriteConfig(enabled).Success);
+        Assert.False(watcher.IsSessionRequested);
+        watcher.GetSince(0);
+        var previousGeneration = watcher.CaptureGeneration;
+        Assert.NotNull(previousGeneration);
+        watcher.HandleQueryEvent(4242, "first.example");
+        Assert.Single(watcher.GetSince(0).Records);
+
+        var rejected = _store.WriteConfigIfBaseMatches("[query_log]\n", new string('0', 64));
+        Assert.Equal(PlatformErrorKind.Conflict, rejected.Error);
+        Assert.Single(watcher.GetSince(0).Records);
+
+        Assert.True(_store.WriteConfig("[query_log]\n").Success);
+        Assert.False(watcher.IsSessionRequested);
+        watcher.HandleQueryEvent(previousGeneration, 4242, "late.example");
+        var stopped = watcher.GetSince(0);
+        Assert.Equal(1, stopped.LastSeq);
+        Assert.Empty(stopped.Records);
+        Assert.False(watcher.IsSessionRequested);
+
+        Assert.True(_store.WriteConfig(enabled).Success);
+        Assert.Empty(watcher.GetSince(0).Records);
+        watcher.HandleQueryEvent(previousGeneration, 4242, "late.example");
+        watcher.HandleQueryEvent(4242, "second.example");
+
+        Assert.Equal("second.example", Assert.Single(watcher.GetSince(0).Records).QueryName);
     }
 
     [Fact]
@@ -173,7 +248,7 @@ public class FileSystemConfigStoreTests : IDisposable
     {
         // A lone .md without its .minisig is as FATAL to the proxy as no cache at all, so an
         // incomplete pair is restored to the consistent bundled copy.
-        Directory.CreateDirectory(_temp);
+        ManagedFilePermissions.EnsureRoot(_temp);
         File.WriteAllText(Path.Combine(_temp, "public-resolvers.md"), "orphaned-md-without-signature\n");
 
         Assert.True(_store.EnsureDefaultSourceCaches().Success);
@@ -204,6 +279,47 @@ public class FileSystemConfigStoreTests : IDisposable
     {
         Assert.True(_store.WriteRuleFile(RuleFileKind.BlockedNames, "ads.example\n").Success);
         Assert.Equal("ads.example\n", File.ReadAllText(_paths.RuleFilePath(RuleFileKind.BlockedNames)));
+    }
+
+    [Fact]
+    public void WriteConfig_preservesAdjacentFilesOnSuccessfulAndFailedReplacement()
+    {
+        Assert.True(_store.WriteConfig("max_clients = 1\n").Success);
+        var adjacent = _paths.ConfigFile + ".tmp";
+        File.WriteAllText(adjacent, "pre-existing file");
+        Assert.True(_store.WriteConfig("max_clients = 2\n").Success);
+        Assert.Equal("pre-existing file", File.ReadAllText(adjacent));
+
+        File.SetAttributes(_paths.ConfigFile, FileAttributes.ReadOnly);
+        try
+        {
+            Assert.False(_store.WriteConfig("max_clients = 3\n").Success);
+            Assert.Equal("max_clients = 2\n", File.ReadAllText(_paths.ConfigFile));
+            Assert.Equal("pre-existing file", File.ReadAllText(adjacent));
+        }
+        finally
+        {
+            File.SetAttributes(_paths.ConfigFile, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
+    public void ManagedRuleWrites_canRecoverOriginalBytesAcrossStoreInstances()
+    {
+        ManagedFilePermissions.EnsureRoot(_paths.BaseDir);
+        var path = _paths.RuleFilePath(RuleFileKind.BlockedNames);
+        var original = Encoding.UTF8.GetPreamble().Concat("old.example\r\n"u8.ToArray()).ToArray();
+        File.WriteAllBytes(path, original);
+        Assert.True(_store.WriteRuleFile(RuleFileKind.BlockedNames, "new.example\n").Success);
+        var reopened = new FileSystemConfigStore(_paths);
+        Assert.True(reopened.WriteRuleFile(RuleFileKind.BlockedNames, "newer.example\n").Success);
+        Assert.True(reopened.WriteRuleFile(RuleFileKind.CaptivePortals, "portal.example\n").Success);
+        var transaction = new ManagedFileTransaction(_paths);
+        Assert.Equal(ManagedTransactionPhase.Staged, transaction.Inspect().Value!.Phase);
+        Assert.True(transaction.BeginApply(Guid.NewGuid(), new string('a', 64), true).Success);
+        Assert.True(transaction.Restore().Success);
+        Assert.Equal(original, File.ReadAllBytes(path));
+        Assert.False(File.Exists(_paths.RuleFilePath(RuleFileKind.CaptivePortals)));
     }
 
     // ---- E1(c): real-filesystem WriteRuleFile — backup / atomic replace / SafePath / rollback ----
@@ -318,6 +434,136 @@ public class FileSystemConfigStoreTests : IDisposable
     }
 
     // ---- B2: compare-and-swap write (BE-6 optimistic concurrency, IC-9/IC-10) ----
+
+    private const string ProxiedForward = "example.org $PROXY:192.0.2.4:53\n";
+
+    [Fact]
+    public void ManagedCloak_preventsDisablingPtrIfItsRemovalMakesAReverseLookupLoop()
+    {
+        const string rules = "host.example 192.0.2.1\n=1.2.0.192.in-addr.arpa 1.2.0.192.in-addr.arpa";
+        const string wired = "cloaking_rules = './cloaking-rules.txt'\n";
+        Assert.True(_store.WriteConfig("cloak_ptr = true\n").Success);
+        Assert.True(_store.WriteRuleFile(RuleFileKind.Cloaking, rules).Success);
+        Assert.True(_store.WriteConfig(wired + "cloak_ptr = true\n").Success);
+        var result = _store.WriteConfigIfBaseMatches(wired + "cloak_ptr = false\n", Sha256HexOfFile(_paths.ConfigFile));
+        Assert.Equal(PlatformErrorKind.InvalidArgument, result.Error);
+        Assert.Equal(wired + "cloak_ptr = true\n", _store.ReadConfig().Value);
+        Assert.True(_store.WriteConfig("cloak_ptr = false\n").Success);
+    }
+
+    [Fact]
+    public void RegexConfigSave_detectsAnExternalConfigChangeDuringTheEngineCheck()
+    {
+        const string newer = "max_clients = 22\n";
+        Assert.True(_store.WriteConfig("max_clients = 10\n").Success);
+        File.WriteAllText(_paths.RuleFilePath(RuleFileKind.BlockedNames), "regex: `example`");
+        var store = new FileSystemConfigStore(_paths, (_, _, _) =>
+        {
+            File.WriteAllText(_paths.ConfigFile, newer);
+            return PlatformResult.Ok();
+        });
+        var result = store.WriteConfigIfBaseMatches("[blocked_names]\nblocked_names_file = 'blocked-names.txt'\n",
+            Sha256HexOfFile(_paths.ConfigFile));
+        Assert.Equal(PlatformErrorKind.Conflict, result.Error);
+        Assert.Equal(newer, _store.ReadConfig().Value);
+    }
+
+    [Fact]
+    public void RegexSave_checksTheActualCandidateScheduleAndAllowsUnwiringOrRepair()
+    {
+        const string rules = "regex: `example` @work\n";
+        const string scheduled = "[schedules.work]\nmon = [{after='08:00',before='17:00'}]\n";
+        const string wired = "[blocked_names]\nblocked_names_file = './allowed-names.txt'\n";
+        var store = new FileSystemConfigStore(_paths, (kind, raw, config) =>
+        {
+            Assert.Equal(RuleFileKind.AllowedNames, kind);
+            Assert.Equal(rules, raw);
+            return config.GetRaw("schedules.work") is null
+                ? PlatformResult.Fail(PlatformErrorKind.InvalidArgument, "schedule missing")
+                : PlatformResult.Ok();
+        });
+        Assert.True(store.WriteConfig(scheduled).Success);
+        Assert.True(store.WriteRuleFile(RuleFileKind.AllowedNames, rules).Success);
+        Assert.True(store.WriteConfig(wired + scheduled).Success);
+        Assert.Equal(PlatformErrorKind.InvalidArgument, store.WriteConfig(wired).Error);
+        Assert.Equal(wired + scheduled, File.ReadAllText(_paths.ConfigFile));
+        Assert.True(store.WriteConfig("max_clients = 1\n").Success);
+        Assert.True(store.WriteRuleFile(RuleFileKind.AllowedNames, "ordinary.example\n").Success);
+    }
+
+    [Theory]
+    [InlineData(RuleFileKind.BlockedNames)]
+    [InlineData(RuleFileKind.AllowedNames)]
+    public void RegexSave_withoutAnAuthenticatedEngine_preservesThePreviousRuleFile(RuleFileKind kind)
+    {
+        const string previous = "old.example\n";
+        Assert.True(_store.WriteRuleFile(kind, previous).Success);
+
+        var result = _store.WriteRuleFile(kind, "regex: `[a-z]+`");
+
+        Assert.False(result.Success);
+        Assert.Equal(previous, File.ReadAllText(_paths.RuleFilePath(kind)));
+    }
+
+    [Theory]
+    [InlineData("blocked_names", RuleFileKind.BlockedNames)]
+    [InlineData("allowed_names", RuleFileKind.AllowedNames)]
+    public void RegexConfigSave_rechecksAPreexistingManagedListBeforeWiringIt(string section, RuleFileKind kind)
+    {
+        const string previous = "max_clients = 10\n";
+        Assert.True(_store.WriteConfig(previous).Success);
+        var path = _paths.RuleFilePath(kind);
+        File.WriteAllText(path, "regex: `[`\n");
+        var candidate = $"[{section}]\n{section}_file = '{Path.GetFileName(path)}'\n";
+
+        var result = _store.WriteConfigIfBaseMatches(candidate, Sha256HexOfFile(_paths.ConfigFile));
+
+        Assert.False(result.Success);
+        Assert.Equal(previous, File.ReadAllText(_paths.ConfigFile));
+    }
+
+    [Theory]
+    [InlineData("forwarding-rules.txt")]
+    [InlineData(".\\forwarding-rules.txt")]
+    [InlineData("FORWARDING-RULES.TXT")]
+    public void ManagedForwarding_wiringStagedProxiedRules_requiresMainProxy(string relativePath)
+    {
+        const string previous = "max_clients = 10\n";
+        Assert.True(_store.WriteConfig(previous).Success);
+        Assert.True(_store.WriteRuleFile(RuleFileKind.Forwarding, ProxiedForward).Success);
+        var candidate = $"forwarding_rules = '{relativePath}'\nhttp_proxy = 'http://127.0.0.1:8080'\n";
+
+        var rejected = _store.WriteConfigIfBaseMatches(candidate, Sha256HexOfFile(_paths.ConfigFile));
+
+        Assert.Equal(PlatformErrorKind.InvalidArgument, rejected.Error);
+        Assert.Contains("proxy", rejected.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(previous, File.ReadAllText(_paths.ConfigFile));
+        Assert.True(_store.WriteConfigIfBaseMatches(candidate + "proxy = 'socks5://127.0.0.1:1080'\n",
+            Sha256HexOfFile(_paths.ConfigFile)).Success);
+    }
+
+    [Fact]
+    public void ManagedForwarding_activeRules_validateRuleEditsAndAllowUnwiring()
+    {
+        const string previous = "example.org 192.0.2.4:53\n";
+        var path = _paths.RuleFilePath(RuleFileKind.Forwarding);
+        Assert.True(_store.WriteRuleFile(RuleFileKind.Forwarding, previous).Success);
+        Assert.True(_store.WriteConfig($"forwarding_rules = '{path}'\n").Success);
+
+        var rejected = _store.WriteRuleFile(RuleFileKind.Forwarding, ProxiedForward);
+
+        Assert.Equal(PlatformErrorKind.InvalidArgument, rejected.Error);
+        Assert.Equal(previous, File.ReadAllText(path));
+        Assert.True(_store.WriteConfigIfBaseMatches("max_clients = 10\n", Sha256HexOfFile(_paths.ConfigFile)).Success);
+        Assert.True(_store.WriteRuleFile(RuleFileKind.Forwarding, ProxiedForward).Success);
+    }
+
+    [Fact]
+    public void ManagedForwarding_externalRulePath_isNeverReadByStore()
+    {
+        Assert.True(_store.WriteRuleFile(RuleFileKind.Forwarding, ProxiedForward).Success);
+        Assert.True(_store.WriteConfig("forwarding_rules = 'external/forwarding-rules.txt'\n").Success);
+    }
 
     /// <summary>Lowercase hex SHA-256 of a text's UTF-8 bytes (the IC-9 shape).</summary>
     private static string Sha256HexOf(string text) =>

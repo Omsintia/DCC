@@ -13,8 +13,10 @@ public sealed class StatusHandler : ICommandHandler
     private readonly IProxyServiceController _proxy;
     private readonly IFirewallKillSwitch _killSwitch;
     private readonly ILeakMitigationPolicy _leak;
+    private readonly Func<DateTimeOffset?, (string? State, bool? AllowsClassic)>? _easyCrypt;
 
-    public StatusHandler(IProxyServiceController proxy, IFirewallKillSwitch killSwitch, ILeakMitigationPolicy leak)
+    public StatusHandler(IProxyServiceController proxy, IFirewallKillSwitch killSwitch, ILeakMitigationPolicy leak,
+        Func<DateTimeOffset?, (string? State, bool? AllowsClassic)>? easyCrypt = null)
     {
         ArgumentNullException.ThrowIfNull(proxy);
         ArgumentNullException.ThrowIfNull(killSwitch);
@@ -22,6 +24,7 @@ public sealed class StatusHandler : ICommandHandler
         _proxy = proxy;
         _killSwitch = killSwitch;
         _leak = leak;
+        _easyCrypt = easyCrypt;
     }
 
     public IpcCommandType Command => IpcCommandType.GetStatus;
@@ -34,13 +37,18 @@ public sealed class StatusHandler : ICommandHandler
                 Result<StatusResponse>.Fail(PlatformResultMapping.ToIpc(state.Error), state.Message ?? "status query failed"));
 
         var running = state.Value == ProxyServiceState.Running;
+        var started = running ? _proxy.GetRunningSinceUtc() : null;
+        var easyCrypt = _easyCrypt?.Invoke(started) ?? default;
         var response = new StatusResponse(
             ProxyRunning: running,
             ActiveResolver: null,   // reserved wire slot - the UI derives it from the config (IActiveResolverReader)
             KillSwitchEnabled: _killSwitch.IsKillSwitchActive(),
             LeakMitigationsEnabled: _leak.AreLeakMitigationsEnabled(),
             ProtocolVersion: IpcProtocol.Version,
-            HelperBuild: typeof(StatusHandler).Assembly.GetName().Version?.ToString() ?? "0.0.0");
+            HelperBuild: typeof(StatusHandler).Assembly.GetName().Version?.ToString() ?? "0.0.0",
+            ProxyStartedUtc: started,
+            LogStart: started.HasValue ? _proxy.GetLogStart(started) : null,
+            EasyCryptState: easyCrypt.State, EasyCryptAllowsClassic: easyCrypt.AllowsClassic);
         return IpcSerializer.SerializePayload(Result<StatusResponse>.Ok(response));
     }
 }

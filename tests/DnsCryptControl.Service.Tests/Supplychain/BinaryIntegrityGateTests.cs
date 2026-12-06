@@ -5,6 +5,7 @@ using DnsCryptControl.Platform;
 using DnsCryptControl.Service;
 using DnsCryptControl.Service.State;
 using DnsCryptControl.Service.Supplychain;
+using DnsCryptControl.Service.Windows;
 using Xunit;
 
 namespace DnsCryptControl.Service.Tests.Supplychain;
@@ -20,7 +21,7 @@ public class BinaryIntegrityGateTests
 
     private static string WriteExe(ProtectedPaths paths, string content)
     {
-        Directory.CreateDirectory(paths.BaseDir);
+        ManagedFilePermissions.EnsureRoot(paths.BaseDir);
         File.WriteAllText(paths.ProxyExeFile, content);
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
     }

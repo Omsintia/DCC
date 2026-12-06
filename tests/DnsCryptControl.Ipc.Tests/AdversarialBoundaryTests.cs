@@ -60,6 +60,18 @@ public class AdversarialBoundaryTests
         Assert.NotEqual(IpcErrorCode.Unsupported, result.Code);
     }
 
+    [Fact]
+    public void ProbeEasyCrypt_requires_explicit_preset_and_fallback_choice()
+    {
+        var dispatcher = BuildDispatcher(out _);
+        foreach (var payload in new[] { null, "{}", "{\"Preset\":3}", "{\"Preset\":0,\"AllowClassic\":true}" })
+        {
+            var request = IpcSerializer.Serialize(new IpcRequest(IpcCommandType.ProbeEasyCrypt, payload));
+            var response = IpcSerializer.DeserializePayload<Result>(dispatcher.Dispatch(request));
+            Assert.Equal(IpcErrorCode.ValidationFailed, response!.Code);
+        }
+    }
+
     [Theory]
     [InlineData(IpcCommandType.ApplyDnsToAllAdapters, typeof(ApplyDnsToAllAdaptersHandler))]
     [InlineData(IpcCommandType.RestoreDns, typeof(RestoreDnsHandler))]

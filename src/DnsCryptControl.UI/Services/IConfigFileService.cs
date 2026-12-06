@@ -13,10 +13,7 @@ public sealed record ConfigLoadResult(bool Success, string? Text, string? Sha256
     public static ConfigLoadResult Fail(string error) => new(false, null, null, error);
 }
 
-/// <summary>How a Save &amp; apply attempt ended. The distinctions matter to the editor:
-/// everything up to and including <see cref="HelperUnavailable"/>-on-write means NOTHING
-/// was written; <see cref="RestartFailed"/> and <see cref="ProxyRejected"/> mean the
-/// config WAS saved but its application is unverified/rejected.</summary>
+/// <summary>The configuration save or recovery outcome presented by the editor.</summary>
 public enum ConfigSaveOutcomeKind
 {
     /// <summary>Written, proxy restarted, and status confirmed the proxy running.</summary>
@@ -53,11 +50,24 @@ public enum ConfigSaveOutcomeKind
     /// the poll timeout — the new config appears rejected by the proxy (§7.3; DNS stays
     /// at loopback by construction). Never a green state.</summary>
     ProxyRejected,
+    Restored,
+    RecoveryRequired,
+    Pending,
+    Unknown,
+    RestoredUnverified,
 }
 
 /// <summary>Outcome of <see cref="IConfigFileService.SaveAndApplyAsync"/>: a
 /// discriminated kind plus the human-actionable message the editor shows verbatim.</summary>
-public sealed record ConfigSaveOutcome(ConfigSaveOutcomeKind Kind, string? Message);
+public sealed record ConfigSaveOutcome(ConfigSaveOutcomeKind Kind, string? Message, string? BaseSha256 = null, Guid? OperationId = null);
+
+/// <summary>Look up a specific saved operation without submitting configuration text.
+/// Restoration requires a separate, explicit user action for that operation.</summary>
+public interface IConfigApplyRecovery
+{
+    Task<ConfigSaveOutcome> CheckApplyAsync(Guid? operationId, CancellationToken ct);
+    Task<ConfigSaveOutcome> RestoreApplyAsync(Guid operationId, CancellationToken ct);
+}
 
 /// <summary>
 /// The Configuration editor's single read path for <c>dnscrypt-proxy.toml</c>
@@ -72,11 +82,10 @@ public interface IConfigFileService
     /// (missing/locked/unreadable file → failure result); never throws.</summary>
     ConfigLoadResult Load();
 
-    /// <summary>Outcome-typed save orchestration (§7.3): version-skew handshake gate →
-    /// frame-size pre-check → policy-gated compare-and-swap <c>WriteConfig</c> →
-    /// <c>RestartProxy</c> → status poll until the proxy reports running (or timeout).
-    /// <paramref name="baseSha256"/> is the LOAD-time snapshot sha (P5b-E8): any
-    /// concurrent on-disk change surfaces as an explicit <see cref="ConfigSaveOutcomeKind.Conflict"/>
-    /// rather than being silently rebased over.</summary>
+    /// <summary>Check the helper version, then submit one operation with a compare-and-swap base
+    /// derived from the raw config bytes. The helper owns the write, restart and recovery decision.
+    /// A lost reply is reconciled by operation ID before another save can be sent.</summary>
     Task<ConfigSaveOutcome> SaveAndApplyAsync(string candidateText, string baseSha256, CancellationToken ct);
+    Task<ConfigSaveOutcome> SaveEasyCryptAsync(string candidateText, string baseSha256, Func<bool>? hasDrafts, CancellationToken ct) =>
+        Task.FromResult(new ConfigSaveOutcome(ConfigSaveOutcomeKind.HelperIncompatible, "Easy Crypt needs a matching helper."));
 }

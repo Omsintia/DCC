@@ -349,6 +349,28 @@ public class AnonymizedDnsViewModelTests
     // ---- add-route builder via combo (the relay picker was blank — no ItemsSource) ----
 
     [Fact]
+    public async Task wildcard_route_offers_ipv6_dnscrypt_and_odoh_relays_for_engine_selection()
+    {
+        var snaps = new[]
+        {
+            Snapshot("relays", new[]
+            {
+                Entry("dnscrypt-v4", DnsCryptRelayStamp()),
+                Entry("dnscrypt-v6", DnsCryptRelayStamp("2001:db8::1")),
+                Entry("odoh-v6", OdohRelayStamp("2001:db8::2")),
+            }),
+        };
+        var h = await LoadedAsync("ipv6_servers = true\nodoh_servers = true\n", snaps);
+        h.Vm.AddRoute("*", new[] { "*" });
+
+        var row = Assert.Single(h.Vm.Routes);
+        Assert.Equal(new[] { "*" }, row.Via);
+        Assert.Contains("dnscrypt-v4", row.ViaCandidates);
+        Assert.Contains("dnscrypt-v6", row.ViaCandidates);
+        Assert.Contains("odoh-v6", row.ViaCandidates);
+    }
+
+    [Fact]
     public async Task add_via_candidates_are_populated_at_load_with_every_relay_and_the_wildcard()
     {
         // The builder's via combo had NO ItemsSource, so the relay picker was ALWAYS blank (an ODoH server
@@ -689,6 +711,48 @@ public class AnonymizedDnsViewModelTests
     {
         var h = await LoadedAsync(StrictEnabledConfig);
 
+        Assert.Null(h.Vm.StrictBannerMessage);
+    }
+
+    [Fact]
+    public async Task missing_certificate_fallback_warns_and_strict_fix_persists_false_after_reload()
+    {
+        var h = await LoadedAsync(WeakEnabledConfig + "skip_incompatible = true\n");
+        Assert.Contains("certificate", h.Vm.StrictBannerMessage ?? "", StringComparison.OrdinalIgnoreCase);
+        Assert.False(h.Vm.IsDirty);
+
+        h.Vm.ApplyStrictFix();
+        ScriptApplied(h.File, Sha2);
+        await h.Vm.SaveAndApplyCommand.ExecuteAsync(null);
+
+        var saved = Assert.Single(h.File.SaveCalls).Text;
+        Assert.Contains("direct_cert_fallback = false", saved, StringComparison.Ordinal);
+        Assert.Contains("server_name = 'cloudflare'", saved, StringComparison.Ordinal);
+        Assert.Null(h.Vm.StrictBannerMessage);
+        Assert.False(h.Vm.IsDirty);
+    }
+
+    [Fact]
+    public async Task removing_explicit_false_on_disk_changes_certificate_fallback_and_conflicts_with_a_staged_edit()
+    {
+        var h = await LoadedAsync(StrictEnabledConfig);
+        h.Vm.ApplyStrictFix();
+        h.File.NextLoad = ConfigLoadResult.Ok(WeakEnabledConfig + "skip_incompatible = true\n", Sha2);
+        ScriptApplied(h.File, new string('c', 64));
+        await h.Vm.SaveAndApplyCommand.ExecuteAsync(null);
+
+        Assert.Contains("direct_cert_fallback", h.Vm.ConflictMessage ?? "", StringComparison.Ordinal);
+        Assert.Empty(h.File.SaveCalls);
+    }
+
+    [Fact]
+    public async Task strict_switch_updates_with_empty_routes_even_while_the_banner_stays_hidden()
+    {
+        var h = await LoadedAsync("[anonymized_dns]\nroutes = []\nskip_incompatible = true\n");
+        Assert.False(h.Vm.AreStrictSettingsApplied);
+        Assert.Null(h.Vm.StrictBannerMessage);
+        Assert.PropertyChanged(h.Vm, nameof(h.Vm.AreStrictSettingsApplied), h.Vm.ApplyStrictFix);
+        Assert.True(h.Vm.AreStrictSettingsApplied);
         Assert.Null(h.Vm.StrictBannerMessage);
     }
 
@@ -1170,6 +1234,7 @@ public class AnonymizedDnsViewModelTests
         Assert.True(h.Vm.HasUncoveredServers);
         Assert.DoesNotContain("all covered", h.Vm.CoverageSummary ?? "", StringComparison.OrdinalIgnoreCase);
         Assert.Contains("applies to nothing", h.Vm.CoverageSummary!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Anonymizing", h.Vm.AnonymizationStateText, StringComparison.OrdinalIgnoreCase);
         // Pristine zero-pool banner surfaced at load (before any edit).
         Assert.NotNull(h.Vm.ZeroPoolBannerMessage);
         Assert.False(h.Vm.IsDirty);

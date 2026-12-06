@@ -29,6 +29,8 @@ internal sealed class IntegrityGatedProxyServiceController : IProxyServiceContro
     private readonly IProxyServiceController _inner;
     private readonly BinaryIntegrityGate _gate;
     private readonly IConfigStore _configStore;
+    private readonly Func<Func<PlatformResult>, PlatformResult> _launchWithNameListRecovery;
+    private readonly Func<Func<PlatformResult>, PlatformResult> _withRecordedStop;
     private readonly ILogger<IntegrityGatedProxyServiceController> _logger;
 
     private static readonly Action<ILogger, string, string, Exception?> LogLaunchBlocked =
@@ -40,16 +42,21 @@ internal sealed class IntegrityGatedProxyServiceController : IProxyServiceContro
         IProxyServiceController inner,
         BinaryIntegrityGate gate,
         IConfigStore configStore,
-        ILogger<IntegrityGatedProxyServiceController> logger)
+        ILogger<IntegrityGatedProxyServiceController> logger,
+        Func<Func<PlatformResult>, PlatformResult> launchWithNameListRecovery,
+        Func<Func<PlatformResult>, PlatformResult>? withRecordedStop = null)
     {
         ArgumentNullException.ThrowIfNull(inner);
         ArgumentNullException.ThrowIfNull(gate);
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(launchWithNameListRecovery);
         _inner = inner;
         _gate = gate;
         _configStore = configStore;
         _logger = logger;
+        _launchWithNameListRecovery = launchWithNameListRecovery;
+        _withRecordedStop = withRecordedStop ?? (stop => stop());
     }
 
     /// <inheritdoc/>
@@ -81,13 +88,15 @@ internal sealed class IntegrityGatedProxyServiceController : IProxyServiceContro
                 $"launch blocked: could not seed the default resolver-list cache ({seed.Message ?? "unknown"})");
         }
 
-        return launch();
+        return _launchWithNameListRecovery(launch);
     }
 
     // Tear-down / query paths are intentionally NOT gated: a bad binary must still be stoppable,
     // removable, and queryable. Install re-verifies separately (records the hash before its own Start).
     /// <inheritdoc/>
     public PlatformResult Stop() => _inner.Stop();
+
+    public PlatformResult StopByUser() => _withRecordedStop(_inner.Stop);
 
     /// <inheritdoc/>
     public PlatformResult Install() => _inner.Install();
@@ -97,4 +106,7 @@ internal sealed class IntegrityGatedProxyServiceController : IProxyServiceContro
 
     /// <inheritdoc/>
     public PlatformResult<ProxyServiceState> GetState() => _inner.GetState();
+
+    public DateTimeOffset? GetRunningSinceUtc() => _inner.GetRunningSinceUtc();
+    public ProxyLogStart? GetLogStart(DateTimeOffset? generation) => _inner.GetLogStart(generation);
 }

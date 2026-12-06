@@ -54,4 +54,10 @@ public enum IpcCommandType
     /// consented query-logging session. Optional <c>DnsAttributionsPayload</c> cursor (absent ⇒
     /// from the start); <c>Result&lt;DnsAttributionBatch&gt;</c> response.</summary>
     GetDnsAttributions,
+
+    ApplyConfig,
+    GetConfigApplyResult,
+    RestoreConfigApply,
+    CheckPostQuantum,
+    ProbeEasyCrypt,
 }

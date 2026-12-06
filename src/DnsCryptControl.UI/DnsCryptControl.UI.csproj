@@ -2,11 +2,11 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <!-- Phase 5f: WPF-UI 4.x dropped its NotifyIcon, so the tray icon uses the WinForms one. This flag
          enables System.Windows.Forms + System.Drawing on this UI project only (both are in-platform for
-         net8.0-windows, so no CA1416). No WinForms message loop is used — the WPF pump drives the icon. -->
+         net10.0-windows, so no CA1416). No WinForms message loop is used — the WPF pump drives the icon. -->
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <!-- Branded shield/DCC icon: the exe icon (Explorer, taskbar fallback, tray via
@@ -42,7 +42,7 @@
   <ItemGroup>
     <PackageReference Include="WPF-UI" Version="4.3.0" />
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.15" />
   </ItemGroup>
 
   <ItemGroup>

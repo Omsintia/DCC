@@ -39,6 +39,8 @@ public sealed class InstalledBinaryRecordStore
             try
             {
                 if (!File.Exists(_path)) return null;
+                ManagedFilePermissions.VerifyTrustedDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
+                _ = ManagedFilePermissions.ReadTrustedFileAccess(_path);
                 if (JsonStateReadGuard.IsOversized(_path)) return null;             // OOM/amplification guard
                 var json = File.ReadAllText(_path);
                 if (!JsonStateReadGuard.IsWellFormedWithinDepth(json)) return null;  // depth/malformed guard
@@ -57,21 +59,38 @@ public sealed class InstalledBinaryRecordStore
         var record = new InstalledBinaryRecord(sha256Hex, tag, System.DateTime.UtcNow.ToString("O"));
         lock (_gate)
         {
-            var dir = Path.GetDirectoryName(_path)!;
-            Directory.CreateDirectory(dir);
-            AclHelper.TryHardenAcl(dir);
+            var dir = Path.GetDirectoryName(Path.GetFullPath(_path))!;
+            ManagedFilePermissions.EnsureRoot(dir);
+            ManagedTransactionStorage.CheckPath(_path);
 
             var json = JsonSerializer.Serialize(record, InstalledBinaryRecordJsonContext.Default.InstalledBinaryRecord);
-            var temp = _path + ".tmp";
-            File.WriteAllText(temp, json);
-            AclHelper.TryHardenAcl(temp);
-
-            if (File.Exists(_path))
-                File.Replace(temp, _path, destinationBackupFileName: null);
-            else
-                File.Move(temp, _path, overwrite: true);
-
-            AclHelper.TryHardenAcl(_path);
+            var temp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var created = false;
+            try
+            {
+                using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    using var writer = new StreamWriter(output);
+                    writer.Write(json);
+                }
+                AclHelper.TryHardenAcl(temp);
+                _ = ManagedFilePermissions.ReadTrustedFileAccess(temp);
+                if (File.Exists(_path))
+                {
+                    _ = ManagedFilePermissions.ReadTrustedFileAccess(_path);
+                    File.Replace(temp, _path, destinationBackupFileName: null);
+                }
+                else
+                {
+                    File.Move(temp, _path);
+                }
+            }
+            finally
+            {
+                if (created)
+                    File.Delete(temp);
+            }
         }
     }
 }

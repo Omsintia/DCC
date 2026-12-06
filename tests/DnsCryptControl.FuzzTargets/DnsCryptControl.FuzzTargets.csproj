@@ -8,11 +8,11 @@
     so the fuzzer and the regression replay can never diverge on the contract under test.
 
     Unlike the SharpFuzz harness, this library has NO SharpFuzz/dnlib dependency and is built under the
-    strict repo-root gate (TreatWarningsAsErrors / analyzers / BannedApi). net8.0-windows so it can reach
+    strict repo-root gate (TreatWarningsAsErrors / analyzers / BannedApi). net10.0-windows so it can reach
     the Windows helper's minisign verifier.
   -->
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 

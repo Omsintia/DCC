@@ -32,6 +32,7 @@
                  BoolEditor_Click reads the toggle's own state, so the commit is unaffected. -->
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
                 <ui:ToggleSwitch IsChecked="{Binding EffectiveBool, Mode=OneWay}"
+                                 AutomationProperties.Name="{Binding DisplayName}"
                                  OnContent="on" OffContent="off"
                                  Click="BoolEditor_Click"
                                  VerticalAlignment="Center" />
@@ -97,6 +98,24 @@
 
         <!-- ======================= Banners (E3 outcome states; null = hidden) -->
         <StackPanel Grid.Row="0">
+            <Expander Header="Save recovery" Margin="0,0,0,8">
+                <StackPanel Margin="8">
+                    <TextBlock Text="Operation ID (leave blank for the active or most recent save)" TextWrapping="Wrap" />
+                    <DockPanel Margin="0,4,0,4">
+                        <ui:Button DockPanel.Dock="Right" Content="Check result" Margin="8,0,0,0"
+                                   Command="{Binding CheckReceiptCommand}" />
+                        <TextBox AutomationProperties.Name="Save operation ID"
+                                 Text="{Binding ReceiptId, UpdateSourceTrigger=PropertyChanged}" />
+                    </DockPanel>
+                    <TextBlock Text="{Binding ReceiptStatus}" TextWrapping="Wrap" />
+                    <StackPanel Visibility="{Binding OfferRestore, Converter={StaticResource BoolToVisibility}}">
+                        <CheckBox IsChecked="{Binding ConfirmRestore}" Margin="0,6,0,4"
+                                  Content="Restore the previous configuration and service state for this operation" />
+                        <ui:Button Content="Restore previous configuration" HorizontalAlignment="Left"
+                                   Command="{Binding RestoreReceiptCommand}" />
+                    </StackPanel>
+                </StackPanel>
+            </Expander>
 
             <!-- Load failure (distinct from a parse failure): the whole editor below is
                  disabled via the LoadFailed trigger; Retry is an explicit re-read. -->
@@ -319,7 +338,7 @@
 
                                         <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
                                             <StackPanel Orientation="Horizontal">
-                                                <TextBlock Text="{Binding KeyPath}"
+                                                <TextBlock Text="{Binding DisplayName}" ToolTip="{Binding KeyPath}"
                                                            FontWeight="SemiBold" FontSize="13"
                                                            Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                                 <Border CornerRadius="4" Padding="5,1" Margin="8,0,0,0"

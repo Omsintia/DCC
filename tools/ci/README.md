@@ -8,7 +8,7 @@ like any .NET build.
 
 | Gate | Script | Runs | Needs | Speed |
 |------|--------|------|-------|-------|
-| **Per-PR** | [`ci.ps1`](ci.ps1) | every change (`.github/workflows/ci.yml`: push / PR) | just the .NET 8 SDK | minutes |
+| **Per-PR** | [`ci.ps1`](ci.ps1) | every change (`.github/workflows/ci.yml`: push / PR) | just the .NET 10 SDK | minutes |
 | **Nightly** | [`ci-nightly.ps1`](ci-nightly.ps1) | scheduled + on demand (`.github/workflows/nightly.yml`) | SDK + pinned driver + SharpFuzz tool + BenchmarkDotNet | ~hours |
 
 This matches the phase-6 design's locked decisions: **OQ3** - fuzz *smoke* gates every PR via

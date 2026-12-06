@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Windows;
 using DnsCryptControl.Platform;
@@ -37,8 +38,13 @@ public partial class App : Application, IDisposable
             // C1 registers its services here.
             builder.Services.AddSingleton<IActiveResolverReader, ActiveResolverReader>();
             builder.Services.AddSingleton<IConfigFileService, ConfigFileService>();
+            builder.Services.AddSingleton<IEasyCryptService>(services =>
+                new EasyCryptService(services.GetRequiredService<IConfigFileService>(), services.GetRequiredService<IHelperClient>(),
+                    () => Dispatcher.CheckAccess() ? HasOpenConfigEdits(services) : Dispatcher.Invoke(() => HasOpenConfigEdits(services))));
             // Phase 5c (Group D): the Resolvers + Anonymized DNS tabs and the services they need.
             builder.Services.AddSingleton<IResolverListReader, ResolverListReader>();
+            builder.Services.AddSingleton<PostQuantumEvidenceStore>();
+            builder.Services.AddSingleton<DashboardPostQuantumReader>();
             builder.Services.AddSingleton<IUiStateStore, UiStateStore>();
             builder.Services.AddSingleton<IProbeGate, AlwaysOnlineProbeGate>();
             builder.Services.AddSingleton<ILatencyProber, TcpConnectProber>();
@@ -115,24 +121,39 @@ public partial class App : Application, IDisposable
         }
     }
 
+    private static bool HasOpenConfigEdits(IServiceProvider services)
+    {
+        var configuration = services.GetRequiredService<ConfigurationViewModel>();
+        var resolvers = services.GetRequiredService<ResolversViewModel>();
+        var anonymized = services.GetRequiredService<AnonymizedDnsViewModel>();
+        var filtering = services.GetRequiredService<FilteringViewModel>();
+        var settings = services.GetRequiredService<SettingsViewModel>();
+        return configuration.IsDirty || configuration.IsBusy || configuration.ReceiptBusy ||
+            resolvers.IsDirty || resolvers.IsBusy || anonymized.IsDirty || anonymized.IsBusy ||
+            filtering.IsDirty || filtering.IsBusy || filtering.Editors.Any(editor => editor.IsDirty) ||
+            settings.SoftResetCommand.IsRunning || settings.RemoveProxyCommand.IsRunning ||
+            services.GetRequiredService<QueryMonitorViewModel>().IsBusy || services.GetRequiredService<LogsDiagnosticsViewModel>().IsBusy;
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         // WPF does not await OnExit — drive async disposal to completion synchronously.
         if (_host is not null)
         {
-            // FIX HIGH-1 (per-session query logging): on a CLEAN exit, best-effort STOP the proxy writing
-            // the query log before we tear the host down — so the closed-window during which the LocalSystem
-            // proxy could keep appending browsing history is as small as possible. This is only a shrink of
-            // that window: the real guarantee is InitializeAtLaunchAsync, which hard-resets logging OFF (and
-            // purges) at the next launch regardless of how we exited. So this is bounded + fail-closed: a
-            // slow or failed helper can never hang shutdown, and any fault is swallowed.
+            // Give the helper a bounded chance to stop any app-owned writer, including one whose
+            // previous stop is unconfirmed. Startup retries and purges the owned files after an
+            // unsuccessful exit.
             try
             {
                 var queryMonitor = _host.Services.GetService<QueryMonitorViewModel>();
-                if (queryMonitor is { LoggingEnabled: true })
+                if (queryMonitor is { NeedsOwnedStopOnExit: true })
                 {
-                    using var disableCts = new CancellationTokenSource();
-                    queryMonitor.DisableAsync(disableCts.Token).Wait(TimeSpan.FromSeconds(6));
+                    var timeout = TimeSpan.FromSeconds(6);
+                    using var disableCts = new CancellationTokenSource(timeout);
+                    if (!queryMonitor.DisableAsync(disableCts.Token).Wait(timeout))
+                    {
+                        disableCts.Cancel();
+                    }
                 }
             }
             catch (Exception)

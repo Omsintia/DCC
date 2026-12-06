@@ -246,7 +246,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         IUiStateStore stateStore,
         IUiDispatcher ui,
         ILatencyProber prober,
-        IProbeGate probeGate)
+        IProbeGate probeGate, PostQuantumEvidenceStore? postQuantumEvidence = null)
     {
         ArgumentNullException.ThrowIfNull(configFile);
         ArgumentNullException.ThrowIfNull(listReader);
@@ -262,6 +262,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         _ui = ui;
         _prober = prober;
         _probeGate = probeGate;
+        _pqEvidence = postQuantumEvidence ?? new();
     }
 
     // --------------------------------------------------------------- C1: load + browse
@@ -274,6 +275,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
     /// </summary>
     public async Task LoadAsync(CancellationToken ct)
     {
+        Interlocked.Increment(ref _pqActivationVersion);
         // Any in-flight probe session dies with the reload (C3): its results describe the
         // pre-reload rows, so it must never publish over the fresh baseline.
         CancelProbeSession();
@@ -287,6 +289,10 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
             CancelProbeSession();
             IsProbing = false;
             PendingConsentRequest = null;
+            ResetPqInteraction();
+            _dirtyPqContext = null;
+            _pqDocument = snapshot.Document;
+            _pqTransient.Clear();
             ProbingDisabledReason = null;
             if (!snapshot.Success)
             {
@@ -361,7 +367,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         {
             doc = TomlConfigDocument.Parse(load.Text!);
             selectionConfig = ServerSelectionConfig.FromDocument(doc);
-            lists = _listReader.ReadAll();
+            lists = _listReader.ReadAll(doc);
             uiState = _stateStore.Load();
         }
         catch (Exception ex)
@@ -392,7 +398,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         }
 
         return LoadSnapshotResult.Ok(
-            load.Sha256!, selectionConfig, result.Pool, favorites, rows, headers, lists);
+            load.Sha256!, selectionConfig, result.Pool, favorites, rows, headers, lists) with { Document = doc };
     }
 
     private static ResolverSourceHeader BuildHeader(ResolverListSnapshot list, TomlConfigDocument doc)
@@ -438,7 +444,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
             stamp,
             BuildStampDisplays(entry.Stamps),
             BuildFacets(entry.Stamps),
-            favorites.Contains(entry.Name));
+            favorites.Contains(entry.Name)) { ExactPqStamp = ExactStamp(entry) };
     }
 
     /// <summary>5g-5: projects EVERY parsed stamp for the detail pane (SelectedStamp stays stamps[0] — IC-16).</summary>
@@ -539,6 +545,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         SelectionVerdict.UnsupportedProtocol => "protocol not usable as an upstream",
         SelectionVerdict.Nondeterministic => "mixed stamps — the proxy picks one of N at random",
         SelectionVerdict.NoUsableStamp => "no usable stamp parsed",
+        SelectionVerdict.AfterSourceError => "the proxy stopped reading this source at an earlier malformed entry",
         _ => "excluded",
     };
 
@@ -594,7 +601,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         && (SearchText.Trim().Length > 0
             || FilterDnsCrypt || FilterDoh || FilterOdoh
             || FilterDnssec || FilterNolog || FilterNofilter || FilterIpv4 || FilterIpv6
-            || FilterServers || FilterRelays)
+            || FilterServers || FilterRelays || FilterPostQuantum)
         && !ShowOdohEmptyHint;
 
     /// <summary>5j: the two empty-state hints gate on LoadFailed, but the load-FAILURE path returns
@@ -608,19 +615,22 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
 
     /// <summary>The single _allRows → Rows choke point: text match AND the 5g-1 facet predicate.
     /// Also refreshes the 5j empty-state hints (single exit so both filter paths raise them).</summary>
-    private void ApplySearch()
+    private void ApplySearch(bool preservePqInteraction = false)
     {
+        if (!preservePqInteraction) ResetPqInteraction();
+        RefreshPqRows();
         var filter = SearchText.Trim();
         var protocolFacetActive = FilterDnsCrypt || FilterDoh || FilterOdoh;
         var familyFacetActive = FilterIpv4 || FilterIpv6;
         var kindFacetActive = FilterServers || FilterRelays;
         var anyFacetActive = protocolFacetActive || familyFacetActive || kindFacetActive
-            || FilterDnssec || FilterNolog || FilterNofilter;
+            || FilterDnssec || FilterNolog || FilterNofilter || FilterPostQuantum;
 
         Rows = (filter.Length == 0 && !anyFacetActive)
             ? _allRows
             : _allRows
-                .Where(r => MatchesText(r, filter) && MatchesFacets(r, protocolFacetActive, familyFacetActive, kindFacetActive))
+                .Where(r => MatchesText(r, filter) && MatchesFacets(r, protocolFacetActive, familyFacetActive, kindFacetActive)
+                    && (!FilterPostQuantum || r.PqState == Platform.PostQuantumState.UsesPostQuantum))
                 .ToArray();
 
         OnPropertyChanged(nameof(ShowOdohEmptyHint));
@@ -674,11 +684,11 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>Stages a <c>server_names</c> array write, recording the browse-time baseline for IC-9 divergence.</summary>
-    private void StageServerNames(IReadOnlyList<string> finalNames)
+    private void StageServerNames(IReadOnlyList<string> finalNames, PqSelection? pqSelection = null)
     {
         var browseTime = _loadedSelection?.ServerNames ?? Array.Empty<string>();
         _staged["server_names"] = new StagedOp(
-            "server_names", StagedKind.StringArray, null, browseTime, null, finalNames);
+            "server_names", StagedKind.StringArray, null, browseTime, null, finalNames) { PqSelection = pqSelection };
         RefreshStagedState();
     }
 
@@ -704,7 +714,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         ArgumentNullException.ThrowIfNull(row);
         if (!GuardPickable(row)) return;
         var current = EffectiveServerNames();
-        if (current.Contains(row.Name, StringComparer.Ordinal)) return; // already pinned — no-op
+        if (current.Contains(row.Name, StringComparer.OrdinalIgnoreCase)) return;
         StageServerNames(current.Append(row.Name).ToArray());
         SingleServerWarning = null;
     }
@@ -714,8 +724,8 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
     {
         ArgumentNullException.ThrowIfNull(row);
         var current = EffectiveServerNames();
-        if (!current.Contains(row.Name, StringComparer.Ordinal)) return; // not pinned — no-op
-        StageServerNames(current.Where(n => !string.Equals(n, row.Name, StringComparison.Ordinal)).ToArray());
+        if (!current.Contains(row.Name, StringComparer.OrdinalIgnoreCase)) return;
+        StageServerNames(current.Where(n => !string.Equals(n, row.Name, StringComparison.OrdinalIgnoreCase)).ToArray());
         SingleServerWarning = null;
     }
 
@@ -756,14 +766,16 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
     private bool GuardPickable(ResolverRowViewModel row)
     {
         if (row.IsSelectable && IsAllowlistedName(row.Name)) return true;
-        SaveBlockedReason =
-            $"'{row.Name}' cannot be selected — its name or stamp is malformed (it would be refused by the config allowlist).";
+        SaveBlockedReason = row.Verdict == SelectionVerdict.AfterSourceError
+            ? $"'{row.Name}' cannot be selected because the proxy stopped reading its source at an earlier malformed entry."
+            : $"'{row.Name}' cannot be selected — its name or stamp is malformed (it would be refused by the config allowlist).";
         return false;
     }
 
     /// <summary>Recomputes dirty + the zero-pool save block after a staging change.</summary>
     private void RefreshStagedState()
     {
+        ApplySearch();
         IsDirty = _staged.Count > 0;
         SaveNotice = null;
         RecomputeSaveBlock();
@@ -934,8 +946,8 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
             var freshDisabled = doc.TryGetStringArray("disabled_server_names", out var d) ? d : Array.Empty<string>();
             if (freshDisabled.Count > 0)
             {
-                var disabledSet = new HashSet<string>(freshDisabled, StringComparer.Ordinal);
-                disabledPins = stagedNames.Where(disabledSet.Contains).Distinct(StringComparer.Ordinal).ToArray();
+                var disabledSet = new HashSet<string>(freshDisabled, StringComparer.OrdinalIgnoreCase);
+                disabledPins = stagedNames.Where(disabledSet.Contains).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             }
         }
 
@@ -953,6 +965,9 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
             return PrepareResult.Conflict("the staged changes could not be applied (" + ex.Message + ") — Reload to review.");
         }
 
+        if (serverNamesOp?.PqSelection is { } choice &&
+            !PqSelectionStillValid(choice, fresh.Sha256, doc))
+            return PrepareResult.Conflict("The resolver identity, certificate, route or selection settings changed. Reload and check the post-quantum picks again.");
         return PrepareResult.Ok(doc.ToText(), fresh.Sha256!, disabledPins);
     }
 
@@ -974,7 +989,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
 
     private static bool DefaultFlag(string keyPath) => keyPath switch
     {
-        "dnscrypt_servers" or "doh_servers" or "ipv4_servers" => true,
+        "dnscrypt_servers" or "doh_servers" or "ipv4_servers" or "require_nolog" or "require_nofilter" => true,
         _ => false,
     };
 
@@ -1005,6 +1020,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
                     _ui.Post(() =>
                     {
                         ProxyRejectedMessage = null;
+                        BaseSha256 = outcome.BaseSha256 ?? BaseSha256;
                         SaveNotice = "Configuration saved and applied — an edit made during the save is still unsaved.";
                         SetDisabledPickWarning(disabledPins);
                     });
@@ -1041,6 +1057,15 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
             case ConfigSaveOutcomeKind.HelperIncompatible:
                 _ui.Post(() => HelperIncompatibleMessage = outcome.Message
                     ?? "helper protocol version does not match this app — update the helper and app together, then retry");
+                break;
+
+            case ConfigSaveOutcomeKind.Restored:
+            case ConfigSaveOutcomeKind.RestoredUnverified:
+                _ui.Post(() =>
+                {
+                    BaseSha256 = outcome.BaseSha256 ?? BaseSha256;
+                    SaveError = outcome.Message ?? "The helper restored the previous configuration. Your edits are still unsaved.";
+                });
                 break;
 
             case ConfigSaveOutcomeKind.Rejected:
@@ -1317,15 +1342,19 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
             // And prepend the header comment ONLY when it isn't already present: re-adding after a
             // partial state (e.g. odoh-relays missing but odoh-servers + header already there) must add
             // just the missing table, never a second copy of the comment block.
-            var block = fresh.Text.Contains(OdohSourcesHeaderSignature, StringComparison.Ordinal)
-                ? string.Empty
-                : OdohSourcesHeader;
-            if (!hasServers) block += OdohServersBlock;
-            if (!hasRelays) block += OdohRelaysBlock;
-            candidate = doc.ToText().TrimEnd('\r', '\n') + "\n" + block;
+            candidate = AppendMissingOdohSources(doc.ToText(), hasServers, hasRelays);
         }
 
         return OdohPrepareResult.Ok(candidate, fresh.Sha256!, anchorWarning);
+    }
+
+    internal static string AppendMissingOdohSources(string text, bool hasServers, bool hasRelays)
+    {
+        if (hasServers && hasRelays) return text;
+        var block = text.Contains(OdohSourcesHeaderSignature, StringComparison.Ordinal) ? "" : OdohSourcesHeader;
+        if (!hasServers) block += OdohServersBlock;
+        if (!hasRelays) block += OdohRelaysBlock;
+        return text.TrimEnd('\r', '\n') + "\n" + block;
     }
 
     /// <summary>True when the config has at least one PLAIN (included, IP-stamped DNSCrypt, and NOT routed
@@ -1449,7 +1478,9 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
     /// <summary>Tab-activation freshness reload — only when clean and idle (never discards staged edits).</summary>
     public Task OnTabActivatedAsync()
     {
-        if (IsDirty || IsBusy || _probeSession is not null) return Task.CompletedTask;
+        if (IsBusy) return Task.CompletedTask;
+        if (IsDirty) return RefreshDirtyPqContextAsync();
+        if (_probeSession is not null) return Task.CompletedTask;
         return LoadAsync(CancellationToken.None);
     }
 
@@ -1685,6 +1716,9 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        Interlocked.Increment(ref _pqActivationVersion);
+        ResetPqInteraction();
+        CancelPqExpiry();
         CancelProbeSession();
         GC.SuppressFinalize(this);
     }
@@ -1702,6 +1736,7 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         IReadOnlyList<ResolverSourceHeader> Headers,
         IReadOnlyList<ResolverListSnapshot> Lists)
     {
+        internal TomlConfigDocument? Document { get; init; }
         public PoolSummary Pool => PoolRaw!;
 
         public ServerSelectionConfig Selection => SelectionConfig!;
@@ -1740,7 +1775,10 @@ public sealed partial class ResolversViewModel : ObservableObject, IDisposable
         bool? BrowseTimeBool,
         IReadOnlyList<string>? BrowseTimeArray,
         bool? FinalBool,
-        IReadOnlyList<string>? FinalArray);
+        IReadOnlyList<string>? FinalArray)
+    {
+        public PqSelection? PqSelection { get; init; }
+    }
 
     /// <summary>The result of the IC-9 fresh read-modify-write preparation. <see cref="DisabledPins"/>
     /// carries any staged pinned server_name found in the fresh doc's disabled_server_names (R2 warning).</summary>

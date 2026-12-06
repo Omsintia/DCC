@@ -38,7 +38,7 @@ public sealed class FirewallKillSwitch : IFirewallKillSwitch
     public static IReadOnlyList<string> AllRuleNames { get; } =
         new[] { RuleNameUdp53, RuleNameTcp53, RuleNameTcp853 };
 
-    private static IReadOnlyList<FirewallRuleDescriptor> Descriptors { get; } = new[]
+    private static FirewallRuleDescriptor[] Descriptors { get; } = new[]
     {
         new FirewallRuleDescriptor(RuleNameUdp53,  RuleDescription, ProtocolUdp, "53"),
         new FirewallRuleDescriptor(RuleNameTcp53,  RuleDescription, ProtocolTcp, "53"),
@@ -69,7 +69,14 @@ public sealed class FirewallKillSwitch : IFirewallKillSwitch
     }
 
     /// <inheritdoc/>
-    public PlatformResult SetKillSwitch(bool enable) => enable ? Enable() : Disable();
+    public PlatformResult SetKillSwitch(bool enable)
+    {
+        try { return enable ? Enable() : Disable(); }
+        catch (Exception ex) when (ex is System.IO.IOException or System.IO.InvalidDataException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return PlatformResult.Fail(PlatformErrorKind.OperationFailed, $"Could not access the kill-switch backup: {ex.Message}");
+        }
+    }
 
     private PlatformResult Enable()
     {
@@ -79,7 +86,15 @@ public sealed class FirewallKillSwitch : IFirewallKillSwitch
             return PlatformResult.Fail(PlatformErrorKind.InvalidArgument,
                 $"kill switch blocked: proxy config is not safe under port-53 block — {reason}");
 
-        var added = new List<string>(Descriptors.Count);
+        // A known policy denial leaves existing firewall state untouched. If COM is unavailable,
+        // the existing mutation fallback can still add the blocks but cannot verify them.
+        if (_store.CanEnforceLocalRules() == false)
+            return PlatformResult.Fail(PlatformErrorKind.InvalidArgument,
+                "The active Windows Firewall policy does not allow the DNS kill switch to be verified.");
+
+        // Preserve existing backup evidence and record ownership before touching the firewall.
+        _backup.CaptureFirewallRulesIfAbsent(() => AllRuleNames);
+        var added = new List<string>(Descriptors.Length);
         try
         {
             foreach (var d in Descriptors)
@@ -101,16 +116,16 @@ public sealed class FirewallKillSwitch : IFirewallKillSwitch
                 $"failed to add kill-switch rule: {ex.Message}");
         }
 
-        // IC-6: record the three added rule names into the backup's AddedFirewallRuleNames slice
-        // via the gated helper — captured exactly once, never overwritten.
-        _backup.CaptureFirewallRulesIfAbsent(() => AllRuleNames);
 
-        return PlatformResult.Ok();
+        return IsKillSwitchActive()
+            ? PlatformResult.Ok()
+            : PlatformResult.Fail(PlatformErrorKind.InvalidArgument,
+                "The Windows Firewall rules were written, but DNS kill switch enforcement could not be verified.");
     }
 
     private PlatformResult Disable()
     {
-        // IC-4 guard is intentionally SKIPPED for disable — always allowed to remove.
+        // Removal only touches the three fixed product names, including when a previous install left no backup.
         try
         {
             foreach (var name in AllRuleNames)
@@ -124,27 +139,12 @@ public sealed class FirewallKillSwitch : IFirewallKillSwitch
 
         // Clear our own backup slice (mirrors the other three subsystems' reverts). Routed through
         // SaveOrDeleteIfEmpty so the backup file vanishes once this is the last remaining slice.
-        var state = _backup.Load();
-        if (state is not null && state.AddedFirewallRuleNames.Count > 0)
-            _backup.SaveOrDeleteIfEmpty(state with { AddedFirewallRuleNames = Array.Empty<string>() });
+        _backup.UpdateAfterRestore(current => current.AddedFirewallRuleNames.Count == 0
+            ? current : current with { AddedFirewallRuleNames = Array.Empty<string>() });
 
         return PlatformResult.Ok();
     }
 
     /// <inheritdoc/>
-    public bool IsKillSwitchActive()
-    {
-        HashSet<string> present;
-        try
-        {
-            present = new HashSet<string>(_store.ListNames(), StringComparer.OrdinalIgnoreCase);
-        }
-        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
-        {
-            // cannot enumerate -> report inactive (fail-safe for status reporting).
-            return false;
-        }
-
-        return AllRuleNames.All(present.Contains);
-    }
+    public bool IsKillSwitchActive() => _store.AreRulesEffective(Descriptors);
 }

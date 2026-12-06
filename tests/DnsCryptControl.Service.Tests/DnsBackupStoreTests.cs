@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using DnsCryptControl.Service.State;
+using DnsCryptControl.Service.Tests.Fakes;
+using DnsCryptControl.Service.Windows;
+using DnsCryptControl.Service.Windows.Registry;
 using Microsoft.Win32;
 using Xunit;
 
@@ -115,11 +118,66 @@ public class DnsBackupStoreTests : IDisposable
     }
 
     [Fact]
+    public void Unsupported_policy_values_remain_unchanged_and_are_never_saved_as_restore_data()
+    {
+        var registry = new InMemoryRegistryRoot()
+            .WithValue(RegistryLeakMitigationPolicy.DnsClientSubKey, RegistryLeakMitigationPolicy.SmhnrValueName,
+                new byte[] { 1, 2, 3 }, RegistryValueKind.Binary)
+            .WithValue(BrowserDohPolicy.ChromeKey, BrowserDohPolicy.ModeValue,
+                new[] { "first", "second" }, RegistryValueKind.MultiString);
+        _store.CaptureFirewallRulesIfAbsent(() => ["previous firewall capture"]);
+        var before = File.ReadAllBytes(_file);
+        var leak = new RegistryLeakMitigationPolicy(registry, _store, () => DnsCryptControl.Platform.RebootAdvisory.None);
+        var browser = new BrowserDohPolicy(registry, _store);
+        Assert.False(leak.SetLeakMitigations(true).Success);
+        Assert.False(browser.SetBrowserDohPolicy(true).Success);
+        Assert.Equal(before, File.ReadAllBytes(_file));
+        using var leakKey = registry.OpenSubKey(RegistryLeakMitigationPolicy.DnsClientSubKey, false);
+        using var browserKey = registry.OpenSubKey(BrowserDohPolicy.ChromeKey, false);
+        Assert.Equal(new byte[] { 1, 2, 3 }, Assert.IsType<byte[]>(leakKey!.GetValue(RegistryLeakMitigationPolicy.SmhnrValueName)));
+        Assert.Equal(new[] { "first", "second" }, Assert.IsType<string[]>(browserKey!.GetValue(BrowserDohPolicy.ModeValue)));
+    }
+
+    [Fact]
+    public void Browser_revert_preserves_adapter_captured_after_it_read_the_registry_backup()
+    {
+        var registry = new InterleavingRegistry();
+        var policy = new BrowserDohPolicy(registry, _store);
+        Assert.True(policy.SetBrowserDohPolicy(true).Success);
+        var adapter = Guid.NewGuid().ToString("B");
+        // Browser revert has already loaded its backup when it reaches its first registry write.
+        registry.OnNextOpen = () => _store.CaptureInterfacesIfAbsent(() => [
+            new InterfaceDnsBackup { InterfaceGuid = adapter, WasIpv4Static = false, WasIpv6Static = false }
+        ]);
+        Assert.True(policy.SetBrowserDohPolicy(false).Success);
+        Assert.Null(registry.OnNextOpen);
+        var state = _store.Load();
+        Assert.NotNull(state);
+        Assert.Empty(state.BrowserPolicyValues);
+        Assert.Equal(adapter, Assert.Single(state.Interfaces).InterfaceGuid);
+    }
+
+    private sealed class InterleavingRegistry : IRegistryRoot
+    {
+        private readonly InMemoryRegistryRoot _inner = new();
+        public Action? OnNextOpen { get; set; }
+        public IRegistrySubKey? OpenSubKey(string path, bool writable)
+        {
+            var action = OnNextOpen;
+            OnNextOpen = null;
+            action?.Invoke();
+            return _inner.OpenSubKey(path, writable);
+        }
+        public IRegistrySubKey CreateSubKey(string path) => _inner.CreateSubKey(path);
+        public void DeleteSubKeyTree(string path, bool throwIfMissing) => _inner.DeleteSubKeyTree(path, throwIfMissing);
+    }
+
+    [Fact]
     public void CaptureInterfacesIfAbsent_writesOnce_thenDoesNotOverwrite()
     {
         var first = new[]
         {
-            new InterfaceDnsBackup { InterfaceGuid = "{A}", WasIpv4Static = true,
+            new InterfaceDnsBackup { InterfaceGuid = "{00000000-0000-0000-0000-00000000000A}", WasIpv4Static = true,
                 Ipv4Servers = new[] { "1.1.1.1" }, WasIpv6Static = false, Ipv6Servers = null },
         };
         _store.CaptureInterfacesIfAbsent(() => first);
@@ -127,14 +185,14 @@ public class DnsBackupStoreTests : IDisposable
         // Second capture supplies DIFFERENT data; the un-restored pristine slice must NOT be overwritten.
         _store.CaptureInterfacesIfAbsent(() => new[]
         {
-            new InterfaceDnsBackup { InterfaceGuid = "{B}", WasIpv4Static = false,
+            new InterfaceDnsBackup { InterfaceGuid = "{00000000-0000-0000-0000-00000000000B}", WasIpv4Static = false,
                 Ipv4Servers = null, WasIpv6Static = false, Ipv6Servers = null },
         });
 
         var loaded = _store.Load();
         Assert.NotNull(loaded);
         Assert.Single(loaded!.Interfaces);
-        Assert.Equal("{A}", loaded.Interfaces[0].InterfaceGuid);
+        Assert.Equal("{00000000-0000-0000-0000-00000000000A}", loaded.Interfaces[0].InterfaceGuid);
     }
 
     [Fact]
@@ -142,7 +200,7 @@ public class DnsBackupStoreTests : IDisposable
     {
         _store.CaptureInterfacesIfAbsent(() => new[]
         {
-            new InterfaceDnsBackup { InterfaceGuid = "{A}", WasIpv4Static = false,
+            new InterfaceDnsBackup { InterfaceGuid = "{00000000-0000-0000-0000-00000000000A}", WasIpv4Static = false,
                 Ipv4Servers = null, WasIpv6Static = false, Ipv6Servers = null },
         });
         _store.CaptureRegistryValuesIfAbsent(() => new[]

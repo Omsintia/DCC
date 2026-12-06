@@ -4,4 +4,4 @@ namespace DnsCryptControl.Core.Schema;
 // modeled by Tomlyn as a TomlArray, or the [[section.key]] array-of-tables form modeled as a TomlTableArray.
 // Distinct from Table (a single [table]). Added in Phase 5c after the live VM run found the helper's
 // ConfigValidator rejecting every AnonDNS routes write (typed Table, but the value is a TomlArray).
-public enum SettingValueType { Bool, Long, Float, String, StringArray, Table, TableArray }
+public enum SettingValueType { Bool, Long, Float, String, StringArray, Table, TableArray, UInt16Array }

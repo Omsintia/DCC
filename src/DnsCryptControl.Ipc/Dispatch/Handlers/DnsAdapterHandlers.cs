@@ -25,6 +25,16 @@ public sealed class ApplyDnsToAllAdaptersHandler : ICommandHandler
 
     public string Handle(IpcRequest request)
     {
+        lock (_configurator.ProtectionTransitionLock) { return ApplyUnderLock(); }
+    }
+
+    private string ApplyUnderLock()
+    {
+        var eligible = _configurator.ValidateBeforeEnable();
+        if (!eligible.Success)
+            return IpcSerializer.SerializePayload(Result.Fail(PlatformResultMapping.ToIpc(eligible.Error),
+                eligible.Message ?? "prior DNS cannot be safely captured"));
+
         // Record intent BEFORE applying: a crash mid-apply must still re-assert loopback on boot (fail-closed).
         // If we cannot even persist intent, deny rather than apply without durable protection.
         var intent = _protectionWriter.EnableProtection();
@@ -61,6 +71,11 @@ public sealed class RestoreDnsHandler : ICommandHandler
     public IpcCommandType Command => IpcCommandType.RestoreDns;
 
     public string Handle(IpcRequest request)
+    {
+        lock (_configurator.ProtectionTransitionLock) { return RestoreUnderLock(); }
+    }
+
+    private string RestoreUnderLock()
     {
         // Restore first; only clear intent AFTER a confirmed restore so a crash mid-restore re-asserts (fail-closed).
         var op = _configurator.RestoreDns();

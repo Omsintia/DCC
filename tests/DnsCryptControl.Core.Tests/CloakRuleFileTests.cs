@@ -14,8 +14,8 @@ namespace DnsCryptControl.Core.Tests;
 ///
 /// Unlike names/IPs (skip-and-continue = fail-open), cloaking has TWO FATAL start-blockers: a
 /// degenerate name pattern (<c>*</c>, <c>=</c>, <c>.</c>, <c>**</c>, empty-after-strip, a glob
-/// <c>filepath.Match</c> rejects) and a RECURSIVE CNAME (a <c>=cname</c> target that itself
-/// matches a cloak name pattern in the file). Both make <c>loadRules</c> return an error →
+/// <c>filepath.Match</c> rejects) and a chain of CNAME targets that revisits a rule.
+/// Both make <c>loadRules</c> return an error →
 /// <c>Init</c> aborts → the proxy WON'T START, so our lint flags them as
 /// <see cref="RuleLintSeverity.Error"/> save-blockers. A <c>&gt;2</c>-token line and a
 /// missing-field line are per-line skip-and-continue (still Errors here — the line is dropped).
@@ -196,16 +196,71 @@ public class CloakRuleFileTests
     }
 
     [Fact]
-    public void Parse_recursiveCname_targetMatchesExactPattern_isFatalBlocker()
+    public void Parse_alias_to_an_exact_address_rule_is_valid()
     {
         // '=cname.example' exact-matches, and a target 'cname.example' equals it.
         var file = CloakRuleFile.Parse(
             "=cname.example 1.2.3.4\n" +
             "other.example cname.example\n");
-        Assert.Contains(
-            file.Findings,
-            f => f.Severity == RuleLintSeverity.Error &&
-                 f.Message.Contains("recursive", System.StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(file.Findings);
+    }
+
+    [Theory]
+    [InlineData("start middle\nmiddle end\nend 2001:0DB8:0:0::1")]
+    [InlineData("start middle\nmiddle external.example")]
+    [InlineData("start start\nSTART 192.0.2.1")]
+    [InlineData("start 192.0.2.1\nSTART start")]
+    [InlineData("start start\nSTART external.example")]
+    [InlineData("start host.example\n*.example start\n=host.example 192.0.2.1")]
+    [InlineData("start host.sub.example\n.example start\n*.sub.example 192.0.2.1")]
+    [InlineData("start foo.example\nfoo* start\n.example 192.0.2.1")]
+    [InlineData("start badexample.com\nexample.com start")]
+    [InlineData("x x")]
+    public void Parse_terminating_cloak_chains_round_trip(string rules)
+    {
+        // plugin_cloak.go detectCloakingLoops follows PatternMatcher.Eval's selected target.
+        var file = CloakRuleFile.Parse(rules);
+        Assert.Empty(file.Findings);
+        Assert.Equal(rules, file.Serialize());
+    }
+
+    [Fact]
+    public void Parse_multi_rule_cycle_reports_the_earliest_effective_line_that_reaches_it()
+    {
+        const string rules = "# header\nstart second\nsecond third\nthird second\nSTART second";
+        var file = CloakRuleFile.Parse(rules);
+        var error = Assert.Single(file.Findings);
+        Assert.Equal(RuleLintSeverity.Error, error.Severity);
+        Assert.Equal(3, error.LineNumber);
+        Assert.Equal(rules, file.Serialize());
+    }
+
+    [Theory]
+    [InlineData("*foo* 192.0.2.1", RuleLintSeverity.Warning)]
+    [InlineData("*foo* start", RuleLintSeverity.Error)]
+    public void Cloak_overlaps_distinguish_a_possible_loop_from_an_unavoidable_loop(string alternative, RuleLintSeverity severity)
+    {
+        // Upstream builds the matcher from a Go map; the order of two matching substrings is unspecified.
+        var file = CloakRuleFile.Parse($"start foobar\n*bar* start\n{alternative}");
+        var finding = Assert.Single(file.Findings);
+        Assert.Equal(1, finding.LineNumber);
+        Assert.Equal(severity, finding.Severity);
+    }
+
+    [Theory]
+    [InlineData("host ::ffff:192.0.2.1", "1.2.0.192.in-addr.arpa", true)]
+    [InlineData("host 192.0.2.1", "2.2.0.192.in-addr.arpa", false)]
+    [InlineData("*.zone 192.0.2.1", "1.2.0.192.in-addr.arpa", false)]
+    [InlineData("host ::1\nhost ::2", "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa", true)]
+    [InlineData("host ::1\nhost ::2", "2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa", true)]
+    [InlineData("host ::1\nhost ::2", "3.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa", false)]
+    public void Only_an_actual_synthesized_PTR_terminates_a_reverse_name_cycle(string addressRows, string reverse, bool hasPtr)
+    {
+        string rules = $"{addressRows}\n={reverse} {reverse}";
+        Assert.Contains(CloakRuleFile.Parse(rules).Findings, f => f.Severity == RuleLintSeverity.Error);
+        var enabled = CloakRuleFile.Parse(rules, createPtr: true);
+        Assert.Equal(!hasPtr, enabled.Findings.Any(f => f.Severity == RuleLintSeverity.Error));
+        Assert.Equal(rules, enabled.Serialize());
     }
 
     [Fact]
@@ -238,12 +293,8 @@ public class CloakRuleFileTests
     // ---------------------------------------------------------------- Go-faithful IP classification
 
     // .NET IPAddress.TryParse is LENIENT: it accepts leading-zero octets, short dotted forms,
-    // 0x-hex, and IPv6 zone IDs that Go net.ParseIP (>=Go 1.17, dnscrypt-proxy 2.1.16) REJECTS
-    // as nil. When the proxy's net.ParseIP returns nil it treats the token as a CNAME and runs
-    // its recursive-cloaking start-blocker check on it. If our editor mis-flags such a token
-    // IsIp=true, the recursion pass SKIPS it (CloakRuleFile.Parse: `if (rule.IsIp) continue;`)
-    // and produces a FALSE-CLEAN verdict on a FATAL start-blocker. IsIp must match net.ParseIP:
-    // parse AND canonical round-trip equality (the A2 IpRule precedent).
+    // 0x-hex and IPv6 zone IDs that Go net.ParseIP rejects. Those targets must be followed as
+    // names when checking for a cycle. Go accepts valid expanded and uppercase IPv6 literals.
 
     [Theory]
     [InlineData("1.2.3.04")]   // leading-zero octet
@@ -269,7 +320,7 @@ public class CloakRuleFileTests
         // CNAME '1.2.3.04' (ends with '.04') => the proxy aborts at startup with 'recursive
         // cloaking rule'. Mis-flagging IsIp=true would SKIP recursion => false-clean fail-open.
         var file = CloakRuleFile.Parse(
-            "*.04 9.9.9.9\n" +
+            "*.04 example\n" +
             "example 1.2.3.04\n");
         Assert.Contains(
             file.Findings,
@@ -282,7 +333,7 @@ public class CloakRuleFileTests
     {
         // '=1.2.3.04' exact-matches the CNAME target '1.2.3.04' (proxy treats it as a CNAME).
         var file = CloakRuleFile.Parse(
-            "=1.2.3.04 9.9.9.9\n" +
+            "=1.2.3.04 host\n" +
             "host 1.2.3.04\n");
         Assert.Contains(
             file.Findings,
@@ -290,11 +341,14 @@ public class CloakRuleFileTests
                  f.Message.Contains("recursive", System.StringComparison.OrdinalIgnoreCase));
     }
 
-    [Fact]
-    public void Parse_canonicalIpv6Target_stillIsIp()
+    [Theory]
+    [InlineData("2001:db8::1")]
+    [InlineData("2001:0DB8:0000:0000:0:0:0:1")]
+    [InlineData("::FFFF:C000:201")]
+    public void Parse_validIpv6Target_isAnAddress(string address)
     {
         // Guard against over-tightening: a genuine canonical IPv6 must remain IsIp=true.
-        var file = CloakRuleFile.Parse("localhost 2001:db8::1\n");
+        var file = CloakRuleFile.Parse($"localhost {address}\n");
         var rule = Assert.IsType<CloakRuleLine>(file.Lines[0]).Rule;
         Assert.True(rule.IsIp);
     }

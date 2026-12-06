@@ -103,7 +103,7 @@ internal sealed class BrowserDohPolicy : IBrowserDohPolicy
         catch (Exception ex) when (
             ex is System.Security.SecurityException
             or UnauthorizedAccessException
-            or System.IO.IOException)
+            or System.IO.IOException or System.IO.InvalidDataException)
         {
             return PlatformResult.Fail(
                 PlatformErrorKind.OperationFailed,
@@ -136,12 +136,10 @@ internal sealed class BrowserDohPolicy : IBrowserDohPolicy
 
     private PlatformResult Revert()
     {
-        var state = _backupStore.Load();
-        if (state is null || state.BrowserPolicyValues.Count == 0)
-            return PlatformResult.Ok(); // nothing captured -> already reverted (idempotent)
-
         try
         {
+            var state = _backupStore.LoadForMutation();
+            if (state is null || state.BrowserPolicyValues.Count == 0) return PlatformResult.Ok();
             // Pass 1: restore or delete individual values.
             foreach (var entry in state.BrowserPolicyValues)
             {
@@ -181,13 +179,13 @@ internal sealed class BrowserDohPolicy : IBrowserDohPolicy
 
             // Clear our slice; all other backup slices are left intact. Routed through
             // SaveOrDeleteIfEmpty so the backup file is removed once this is the last slice.
-            _backupStore.SaveOrDeleteIfEmpty(state with { BrowserPolicyValues = Array.Empty<RegistryValueBackup>() });
+            _backupStore.UpdateAfterRestore(current => current with { BrowserPolicyValues = Array.Empty<RegistryValueBackup>() });
             return PlatformResult.Ok();
         }
         catch (Exception ex) when (
             ex is System.Security.SecurityException
             or UnauthorizedAccessException
-            or System.IO.IOException)
+            or System.IO.IOException or System.IO.InvalidDataException)
         {
             return PlatformResult.Fail(
                 PlatformErrorKind.OperationFailed,

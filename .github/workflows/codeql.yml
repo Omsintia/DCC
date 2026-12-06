@@ -29,10 +29,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up .NET 8 SDK
+      - name: Set up .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.422'   # pinned to match CI (a newer floating SDK breaks the strict build)
+          dotnet-version: '10.0.404'   # pinned to match CI (a newer floating SDK breaks the strict build)
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3

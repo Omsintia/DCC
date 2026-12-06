@@ -39,7 +39,7 @@
 
 .PARAMETER MinTests
   Fail the gate if fewer than this many tests actually executed (default 1). `dotnet test` exits 0 on a
-  zero-match filter (.NET 8 has no --fail-on-no-tests), so this floor is the tamper-evidence that the
+  zero-match filter (VSTest has no --fail-on-no-tests), so this floor is the tamper-evidence that the
   suite genuinely ran and the gate is not a silent green having tested nothing.
 
 .PARAMETER SkipBuild   Skip the strict build step (iterate on tests only).
@@ -76,7 +76,7 @@ if (-not (Test-Path $solution)) { throw "solution not found: $solution" }
 $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
 $dotnet = if ($dotnetCmd) { $dotnetCmd.Source } else { 'C:\Program Files\dotnet\dotnet.exe' }
 if (-not (Test-Path $dotnet) -and -not $dotnetCmd) {
-    throw "dotnet not found on PATH or at 'C:\Program Files\dotnet\dotnet.exe'. Install the .NET 8 SDK."
+    throw "dotnet not found on PATH or at 'C:\Program Files\dotnet\dotnet.exe'. Install the .NET 10 SDK."
 }
 
 # Run a native command WITHOUT PS 5.1 turning its stderr into a terminating NativeCommandError (that
@@ -119,7 +119,7 @@ try {
     # --- 2. Test (fuzz smoke + offline replay + frozen-wire gate + all unit/integration tests) ----
     if (-not $SkipTests) {
         # Emit a trx per project so we can PROVE the suite ran: `dotnet test` exits 0 even when a --filter
-        # matches ZERO tests (.NET 8 has no --fail-on-no-tests), so a bad filter or a discovery failure
+        # matches ZERO tests (VSTest has no --fail-on-no-tests), so a bad filter or a discovery failure
         # could otherwise report a green gate having run nothing. We sum the executed count and fail below
         # -MinTests - tamper-evidence against a silent "passed 0 tests" gate.
         $trxDir = Join-Path ([IO.Path]::GetTempPath()) "dcc-ci-trx-$PID"

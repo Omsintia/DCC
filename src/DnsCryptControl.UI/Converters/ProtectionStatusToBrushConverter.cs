@@ -51,6 +51,7 @@ public sealed class ProtectionStatusToBrushConverter : IValueConverter
             ProtectionStatusView.PartiallyProtected => 1,
             ProtectionStatusView.ProxyStopped => 1,      // amber — proxy not running (fail-closed, not leaking)
             ProtectionStatusView.DiagnosticsUnavailable => 1, // amber — reachable + running, DNS check unverifiable this cycle
+            ProtectionStatusView.EasyCryptChecking or ProtectionStatusView.EasyCryptPaused or ProtectionStatusView.EasyCryptClassic => 1,
             ProtectionStatusView.HelperUnavailable => 2, // red
             ProtectionStatusView.HelperIncompatible => 2,
             _ => 3,                                      // neutral gray

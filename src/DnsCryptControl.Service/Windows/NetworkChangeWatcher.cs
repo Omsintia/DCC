@@ -262,12 +262,12 @@ internal sealed class NetworkChangeWatcher : IHostedService, IDisposable
     {
         try
         {
-            if (!_protectionState.Load().ProtectionEnabled)
+            PlatformResult result;
+            lock (_configurator.ProtectionTransitionLock)
             {
-                return;
+                if (!_protectionState.Load().ProtectionEnabled) return;
+                result = _configurator.ReassertLoopback();
             }
-
-            var result = _configurator.ReassertLoopback();
             if (!result.Success)
             {
                 Log.ReassertFailed(_logger, result.Message ?? "(no detail)", null);

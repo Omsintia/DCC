@@ -7,7 +7,7 @@ namespace DnsCryptControl.Core.Tests;
 
 /// <summary>
 /// A5: <see cref="ServerSelection"/> — the proxy-faithful pool evaluator. Each test pins one
-/// row of the verbatim 2.1.16 registration behaviour (family algorithm incl. both-off/DoH-dual/
+/// row of the verbatim 2.1.20 registration behaviour (family algorithm incl. both-off/DoH-dual/
 /// empty-addr-IPv4, manual bypasses only require_*, disabled wins, relays exempt-but-family-filtered,
 /// unsupported protocols, dedup, zero-pool).
 /// </summary>
@@ -150,19 +150,17 @@ public class ServerSelectionTests
     }
 
     [Fact]
-    public void Pool_dedupLastWins_falseSafeZeroPool_isCaught()
+    public void Pool_excluded_duplicate_cannot_replace_a_registered_server()
     {
-        // Core review IMPORTANT: two entries named 'dup' — first v4 (Included), last v6 (family-excluded
-        // under default ipv4-only). The proxy's LAST stamp wins, so the real pool is 0 (proxy won't
-        // start). Counting any-included-with-that-name would falsely report a live pool of 1.
+        // 2.1.20 proxy.go updateRegisteredServers filters each entry before updating existing registrations.
         var config = Config(); // ipv4 true, ipv6 false
         var result = ServerSelection.Evaluate(new[]
         {
             Entry("dup", DohCloudflare),    // v4 -> Included
-            Entry("dup", DohCloudflareV6),  // v6 -> ExcludedByFamilyToggle (authoritative, last)
+            Entry("dup", DohCloudflareV6),  // skipped before the registration update
         }, config);
-        Assert.Equal(0, result.Pool.EffectiveCount);
-        Assert.True(result.Pool.IsZeroPool);
+        Assert.Equal(1, result.Pool.EffectiveCount);
+        Assert.False(result.Pool.IsZeroPool);
     }
 
     [Fact]
@@ -213,8 +211,22 @@ public class ServerSelectionTests
         Assert.True(config.DohServers);
         Assert.False(config.ODoHServers);
         Assert.False(config.RequireDnssec);
+        Assert.True(config.RequireNolog);
+        Assert.True(config.RequireNofilter);
+        Assert.Equal(SelectionVerdict.ExcludedByRequiredProps, Verdict(Entry("google", DohGoogle), config));
 
         // DoH IPv4 server is included under stock defaults; ODoH excluded (odoh off).
         Assert.Equal(SelectionVerdict.Included, Verdict(Entry("cf", DohCloudflare), config));
+    }
+
+    [Fact]
+    public void Pin_and_disable_lists_match_names_case_insensitively()
+    {
+        // 2.1.20 config.go includesName uses strings.EqualFold.
+        var entry = Entry("Resolver", DohCloudflare);
+        var result = ServerSelection.Evaluate(new[] { entry }, Config(serverNames: new[] { "RESOLVER" }));
+        Assert.Equal(1, result.Pool.EffectiveCount);
+        Assert.Empty(result.Pool.MissingPinnedNames);
+        Assert.Equal(SelectionVerdict.ExcludedByDisabled, Verdict(entry, Config(disabled: new[] { "resolver" })));
     }
 }

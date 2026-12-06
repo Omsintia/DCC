@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO;
 using DnsCryptControl.Core.QueryLog;
 using DnsCryptControl.Ipc.Commands;
 using DnsCryptControl.UI.Models;
@@ -18,8 +19,8 @@ namespace DnsCryptControl.UI.Tests;
 ///     the on-disk file.</item>
 ///   <item><b>Read-and-shred plumbing:</b> a poller tick drains the reader, appends parsed rows to the
 ///     bounded ring buffer (cap + eviction), and derives content counts; a reader error never crashes.</item>
-///   <item><b>Poller lifecycle:</b> the poller runs ONLY while logging is enabled AND the tab is active
-///     AND not paused.</item>
+///   <item><b>Poller lifecycle:</b> capture runs while enabled. An uncertain stop keeps only disk
+///     cleanup running.</item>
 /// </list>
 ///
 /// <para>Pure-POCO/IC-5: no WPF types, every post-await observable write through the injected
@@ -29,6 +30,8 @@ namespace DnsCryptControl.UI.Tests;
 public class QueryMonitorViewModelTests
 {
     private static readonly string Sha = new('a', 64);
+    private static readonly string OwnedLogPath = Path.Combine(Path.GetTempPath(), "query.log");
+    private static readonly string OwnedLogConfig = $"[query_log]\nfile = '{OwnedLogPath}'\n";
 
     // ------------------------------------------------------------------ fixtures
 
@@ -59,6 +62,8 @@ public class QueryMonitorViewModelTests
         public Queue<DrainedQueries> DrainQueue { get; } = new();
         public int DrainCalls { get; private set; }
         public int PurgeCalls { get; private set; }
+        public bool? LastPurgeIncludedRotations { get; private set; }
+        public bool PurgeSucceeds { get; set; } = true;
 
         public DrainedQueries Drain()
         {
@@ -66,7 +71,12 @@ public class QueryMonitorViewModelTests
             return DrainQueue.Count > 0 ? DrainQueue.Dequeue() : DrainedQueries.Empty;
         }
 
-        public void Purge() => PurgeCalls++;
+        public bool Purge(bool includeRotations = true)
+        {
+            PurgeCalls++;
+            LastPurgeIncludedRotations = includeRotations;
+            return PurgeSucceeds;
+        }
 
         public void Enqueue(params QueryLogLine[] lines) =>
             DrainQueue.Enqueue(new DrainedQueries(lines, HadReadError: false));
@@ -187,10 +197,44 @@ public class QueryMonitorViewModelTests
             }
 
             Vm = new QueryMonitorViewModel(
-                Config, Reader, Poller, new SynchronousDispatcher(), UiState, Attribution, clock: clock);
+                Config, Reader, Poller, new SynchronousDispatcher(), UiState, Attribution,
+                clock: clock, queryLogPath: OwnedLogPath);
         }
 
         public void Dispose() => Vm.Dispose();
+    }
+
+    [Fact]
+    public async Task EnabledConfigRead_clearsAttentionAfterTransientFailure()
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Fail("config temporarily unreadable");
+        await h.Vm.LoadAsync(CancellationToken.None);
+        Assert.True(h.Vm.CaptureNeedsAttention);
+
+        h.Config.NextLoad = ConfigLoadResult.Ok(OwnedLogConfig, Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+
+        Assert.True(h.Vm.LoggingActive);
+        Assert.False(h.Vm.CaptureNeedsAttention);
+        Assert.Null(h.Vm.ConfigError);
+    }
+
+    [Fact]
+    public async Task FileOnlyCleanupRetry_doesNotApplyConfigWhenLoggingIsAlreadyOff()
+    {
+        using var h = new Harness();
+        h.Reader.PurgeSucceeds = false;
+        await h.Vm.LoadAsync(CancellationToken.None);
+        Assert.True(h.Vm.CaptureNeedsAttention);
+
+        h.Reader.PurgeSucceeds = true;
+        await h.Vm.DisableAsync(CancellationToken.None);
+
+        Assert.Empty(h.Config.SaveCalls);
+        Assert.Equal(2, h.Reader.PurgeCalls);
+        Assert.False(h.Vm.CaptureNeedsAttention);
+        Assert.Null(h.Vm.ConfigError);
     }
 
     private static QueryLogLine Line(
@@ -322,7 +366,7 @@ public class QueryMonitorViewModelTests
     public async Task logging_reads_as_on_when_query_log_file_present()
     {
         using var h = new Harness();
-        h.Config.NextLoad = ConfigLoadResult.Ok("[query_log]\nfile = 'C:\\\\x\\\\query.log'\n", Sha);
+        h.Config.NextLoad = ConfigLoadResult.Ok(OwnedLogConfig, Sha);
         h.Vm.IsActive = true;
 
         await h.Vm.LoadAsync(CancellationToken.None);
@@ -356,7 +400,7 @@ public class QueryMonitorViewModelTests
         using var h = new Harness();
         h.Vm.IsActive = true;
         // Both the launch read AND the DisableAsync RMW re-read see the leftover-enabled config.
-        h.Config.NextLoad = ConfigLoadResult.Ok("[query_log]\nfile = 'C:\\\\x\\\\query.log'\n", Sha);
+        h.Config.NextLoad = ConfigLoadResult.Ok(OwnedLogConfig, Sha);
 
         await h.Vm.InitializeAtLaunchAsync(CancellationToken.None);
 
@@ -370,10 +414,9 @@ public class QueryMonitorViewModelTests
     }
 
     [Fact]
-    public async Task initialize_at_launch_is_a_noop_off_for_a_stock_config()
+    public async Task initialize_at_launch_purges_residue_without_changing_a_stock_config()
     {
-        // FIX HIGH-1: a stock/off config (no query_log.file) is the common case — launch is a pure no-op:
-        // logging stays OFF, nothing is written, the poller stays stopped, nothing is purged.
+        // A prior crash may have left a query log even after the config was switched off.
         using var h = new Harness();
         h.Config.NextLoad = ConfigLoadResult.Ok("listen_addresses = ['127.0.0.1:53']\n", Sha);
 
@@ -382,7 +425,7 @@ public class QueryMonitorViewModelTests
         Assert.False(h.Vm.LoggingEnabled);
         Assert.Null(h.Vm.LoggingOnBanner);
         Assert.Empty(h.Config.SaveCalls); // nothing written for a stock config
-        Assert.Equal(0, h.Reader.PurgeCalls);
+        Assert.Equal(1, h.Reader.PurgeCalls);
         Assert.False(h.Poller.IsRunning);
     }
 
@@ -399,7 +442,7 @@ public class QueryMonitorViewModelTests
         h.Config.SaveCalls.Clear();
 
         // The on-disk config now HAS query_log.file (the in-session enable wrote it) — LoadAsync re-reads it.
-        h.Config.NextLoad = ConfigLoadResult.Ok("[query_log]\nfile = 'C:\\\\x\\\\query.log'\n", Sha);
+        h.Config.NextLoad = ConfigLoadResult.Ok(OwnedLogConfig, Sha);
         await h.Vm.LoadAsync(CancellationToken.None);
 
         Assert.True(h.Vm.LoggingEnabled); // still ON — LoadAsync did not re-disable the in-session enable
@@ -503,21 +546,22 @@ public class QueryMonitorViewModelTests
         using var h = new Harness();
         h.Vm.IsActive = true;
         // Enable first so we have a live state to disable.
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'C:\\\\x\\\\query.log'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         h.Vm.RequestEnable();
         await h.Vm.ConfirmEnableAsync(CancellationToken.None);
         Assert.True(h.Vm.LoggingEnabled);
         h.Config.SaveCalls.Clear();
 
         // Now disable: the RMW re-reads a config that HAS the key so RemoveKey has something to remove.
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'C:\\\\x\\\\query.log'\n", Sha));
+        var beforeStop = h.Reader.PurgeCalls;
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         await h.Vm.DisableAsync(CancellationToken.None);
 
         Assert.False(h.Vm.LoggingEnabled);
         var saved = Assert.Single(h.Config.SaveCalls);
         Assert.DoesNotContain("query.log", saved.Text); // the key was unset
         Assert.False(h.Poller.IsRunning);
-        Assert.Equal(1, h.Reader.PurgeCalls); // the on-disk residue is purged (IC-QM5)
+        Assert.Equal(beforeStop + 1, h.Reader.PurgeCalls);
     }
 
     [Fact]
@@ -530,7 +574,7 @@ public class QueryMonitorViewModelTests
         h.Poller.Fire();
         Assert.Equal(2, h.Vm.Rows.Count); // history is showing before disable
 
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'C:\\\\x\\\\query.log'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         await h.Vm.DisableAsync(CancellationToken.None);
 
         Assert.False(h.Vm.LoggingEnabled);
@@ -549,25 +593,23 @@ public class QueryMonitorViewModelTests
         Assert.True(h.Vm.LoggingEnabled);
         h.Config.SaveCalls.Clear();
 
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'C:\\\\x\\\\query.log'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         h.Config.SaveHandler = (_, _, _) =>
             Task.FromResult(new ConfigSaveOutcome(ConfigSaveOutcomeKind.RestartFailed, "restart not confirmed"));
 
+        var beforeStop = h.Reader.PurgeCalls;
         await h.Vm.DisableAsync(CancellationToken.None);
 
         Assert.False(h.Vm.LoggingEnabled);                 // bytes landed → logging off in the config
-        Assert.False(h.Poller.IsRunning);                  // shredder stopped
-        Assert.Equal(1, h.Reader.PurgeCalls);              // file still purged
+        Assert.True(h.Poller.IsRunning);                   // abandoned history still gets discarded
+        Assert.Equal(beforeStop + 1, h.Reader.PurgeCalls); // file still purged
         Assert.NotNull(h.Vm.ConfigError);                  // but a caveat is surfaced (no false clean stop)
         Assert.Contains("couldn't be confirmed", h.Vm.ConfigError);
     }
 
     [Fact]
-    public async Task disable_with_an_already_canceled_token_does_not_throw_or_restart_the_poller()
+    public async Task canceled_stop_keeps_discarding_without_restarting_capture()
     {
-        // FIX 4: an already-canceled token makes Task.Run throw OperationCanceledException. DisableAsync
-        // must swallow it (contract: never throws) AND must NOT resurrect the poller while LoggingEnabled
-        // is still true — disable always intends to stop, so the shredder stays stopped (fail-closed).
         using var h = new Harness();
         await EnableAndActivateAsync(h);
         Assert.True(h.Poller.IsRunning);
@@ -577,8 +619,120 @@ public class QueryMonitorViewModelTests
 
         await h.Vm.DisableAsync(cts.Token); // must not throw
 
-        Assert.False(h.Poller.IsRunning);   // stopped and NOT resurrected despite the canceled write
-        Assert.False(h.Vm.IsBusy);          // busy released in the finally
+        Assert.True(h.Poller.IsRunning);
+        Assert.True(h.Vm.CaptureNeedsAttention);
+        Assert.False(h.Vm.IsBusy);
+        Assert.False(h.Vm.LoggingActive);
+        var purges = h.Reader.PurgeCalls;
+        h.Poller.Fire();
+        Assert.Equal(purges + 1, h.Reader.PurgeCalls);
+        Assert.Equal(0, h.Reader.DrainCalls);
+        Assert.Empty(h.Attribution.FetchCalls);
+    }
+
+    [Fact]
+    public async Task unconfirmed_stop_discards_until_helper_confirms_even_when_disk_reads_off()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        h.Reader.Enqueue(Line("abandoned.example"));
+        h.Poller.Fire();
+        h.Config.SaveHandler = (_, _, _) => Task.FromResult(
+            new ConfigSaveOutcome(ConfigSaveOutcomeKind.RestartFailed, "restart unconfirmed"));
+
+        await h.Vm.DisableAsync(CancellationToken.None);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        Assert.False(h.Vm.LoggingEnabled);
+        Assert.False(h.Vm.LoggingActive);
+        Assert.True(h.Vm.CaptureNeedsAttention);
+        Assert.True(h.Poller.IsRunning);
+        Assert.True(h.Vm.NeedsOwnedStopOnExit);
+        Assert.Empty(h.Vm.Rows);
+        Assert.Empty(h.Vm.TopDomains);
+        Assert.Equal(QueryLogStats.Empty, h.Vm.Stats);
+
+        var purges = h.Reader.PurgeCalls;
+        var drains = h.Reader.DrainCalls;
+        var attributionCalls = h.Attribution.FetchCalls.Count;
+        h.Poller.Fire();
+        Assert.Equal(purges + 1, h.Reader.PurgeCalls);
+        Assert.Equal(drains, h.Reader.DrainCalls);
+        Assert.Equal(attributionCalls, h.Attribution.FetchCalls.Count);
+
+        h.Config.SaveHandler = null;
+        await h.Vm.DisableAsync(CancellationToken.None);
+        Assert.False(h.Poller.IsRunning);
+        Assert.False(h.Vm.CaptureNeedsAttention);
+        Assert.False(h.Vm.NeedsOwnedStopOnExit);
+    }
+
+    [Fact]
+    public async Task external_destination_is_reported_and_preserved_at_launch()
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok("[query_log]\nfile = 'someone-elses-query.log'\n", Sha);
+
+        await h.Vm.InitializeAtLaunchAsync(CancellationToken.None);
+        Assert.False(h.Vm.LoggingActive);
+        Assert.False(h.Poller.IsRunning);
+        Assert.True(h.Vm.CaptureNeedsAttention);
+        Assert.Contains("external", h.Vm.ConfigError);
+        Assert.DoesNotContain("someone-elses-query.log", h.Vm.ConfigError);
+        Assert.False(h.Vm.CanRetryStop);
+        Assert.False(h.Reader.LastPurgeIncludedRotations ?? true);
+
+        await h.Vm.DisableAsync(CancellationToken.None);
+        Assert.Empty(h.Config.SaveCalls);
+        Assert.Equal(0, h.Reader.DrainCalls);
+        Assert.Empty(h.Attribution.FetchCalls);
+    }
+
+    [Fact]
+    public async Task external_destination_added_after_consent_request_is_not_overwritten()
+    {
+        using var h = new Harness();
+        h.Vm.RequestEnable();
+        h.Config.NextLoad = ConfigLoadResult.Ok("[query_log]\nfile = 'external.log'\n", Sha);
+
+        await h.Vm.ConfirmEnableAsync(CancellationToken.None);
+
+        Assert.False(h.Vm.LoggingActive);
+        Assert.True(h.Vm.CaptureNeedsAttention);
+        Assert.Contains("external", h.Vm.ConfigError);
+        Assert.Empty(h.Config.SaveCalls);
+        Assert.Equal(0, h.Reader.PurgeCalls);
+    }
+
+    [Fact]
+    public async Task consent_closes_if_a_tab_read_discovers_an_external_destination()
+    {
+        using var h = new Harness();
+        h.Vm.RequestEnable();
+        h.Config.NextLoad = ConfigLoadResult.Ok("[query_log]\nfile = 'external.log'\n", Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+
+        await h.Vm.ConfirmEnableAsync(CancellationToken.None);
+        Assert.Null(h.Vm.PendingLoggingConsent);
+        Assert.Empty(h.Config.SaveCalls);
+
+        h.Config.NextLoad = ConfigLoadResult.Ok(string.Empty, Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        h.Vm.RequestEnable();
+        Assert.NotNull(h.Vm.PendingLoggingConsent);
+    }
+
+    [Fact]
+    public async Task dispose_checks_for_an_external_destination_before_touching_rotations()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        h.Config.NextLoad = ConfigLoadResult.Ok("[query_log]\nfile = 'external.log'\n", Sha);
+
+        h.Vm.Dispose();
+
+        Assert.False(h.Reader.LastPurgeIncludedRotations ?? true);
+        Assert.False(h.Poller.IsRunning);
+        Assert.Single(h.Config.SaveCalls);
     }
 
     // ------------------------------------------------------------------ read-and-shred → ring buffer
@@ -643,10 +797,32 @@ public class QueryMonitorViewModelTests
     }
 
     [Fact]
+    public async Task incomplete_capture_remains_visible_after_successful_reads_until_history_is_cleared()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        var sessionChanged = false;
+        h.Vm.Changed += (_, _) => sessionChanged = true;
+        h.Reader.EnqueueReadError();
+        h.Poller.Fire();
+
+        Assert.True(sessionChanged);
+
+        h.Reader.Enqueue(Line("later.example"));
+        h.Poller.Fire();
+
+        Assert.True(h.Vm.HadReadError);
+        Assert.Equal("later.example", Assert.Single(h.Vm.Rows).Name);
+
+        h.Vm.ClearView();
+        Assert.False(h.Vm.HadReadError);
+    }
+
+    [Fact]
     public async Task tick_while_inactive_shreds_and_accumulates_but_display_refreshes_on_reactivation()
     {
         // FIX 1 (the OPSEC-critical one): while logging is on, the read-and-shred loop MUST keep draining
-        // (truncating the on-disk log) even when the tab is NOT active. Phase 5i: the buffer now
+        // (clearing consumed active log bytes) even when the tab is NOT active. The buffer now
         // ACCUMULATES while inactive too (so the Dashboard has data), but the VISIBLE list stays frozen
         // while inactive — it refreshes to show the accumulated buffer when the tab is re-entered.
         using var h = new Harness();
@@ -779,6 +955,182 @@ public class QueryMonitorViewModelTests
     // ------------------------------------------------------------------ IQueryLogSession (Phase 5i)
 
     [Fact]
+    public async Task session_totals_include_captured_queries_after_the_detail_ring_evicts_them()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        h.Reader.Enqueue(Line("earlier.example", QueryAction.Reject), Line("printer.local", QueryAction.Cloak));
+        h.Poller.Fire();
+        h.Reader.Enqueue(Enumerable.Range(0, 500).Select(_ => Line("later.example")).ToArray());
+        h.Poller.Fire();
+
+        Assert.Equal(500, h.Vm.Rows.Count);
+        Assert.Equal(502, h.Vm.Stats.Queries);
+        Assert.Equal(1, h.Vm.Stats.Blocked);
+        Assert.Equal(1, h.Vm.Stats.Cloaked);
+        Assert.Equal(2, h.Vm.Stats.AnsweredLocally);
+        Assert.Equal(500, h.Vm.Stats.UpstreamCount);
+        Assert.Contains(new DomainQueryCount("earlier.example", 1), h.Vm.TopDomains);
+        Assert.DoesNotContain(h.Vm.RecentRows(500), row => row.Name == "earlier.example");
+    }
+
+    [Fact]
+    public async Task top_domains_group_question_names_across_types_actions_tabs_and_filters()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        h.Vm.IsActive = false;
+        h.Vm.Pause();
+        h.Vm.SearchText = "something else";
+        h.Vm.ActionFilter = QueryActionFilter.Blocked;
+
+        h.Reader.Enqueue(Line("EXAMPLE.org."), Line("example.ORG", QueryAction.Reject, "AAAA"),
+            Line("example.org", QueryAction.Cloak), Line("a.example.org"), Line("."),
+            Line("DNSCRYPT-RESOLVER-SELFCHECK.TEST."));
+        h.Poller.Fire();
+
+        Assert.Equal(new[] { new DomainQueryCount("example.org", 3), new DomainQueryCount(".", 1),
+            new DomainQueryCount("a.example.org", 1) }, h.Vm.TopDomains);
+        Assert.Equal(5, h.Vm.Stats.Queries);
+        Assert.Equal(2, h.Vm.Stats.AnsweredLocally);
+        Assert.DoesNotContain(h.Vm.RecentRows(20), row => row.Name.Contains("SELFCHECK", StringComparison.Ordinal));
+        Assert.Empty(h.Vm.Rows); // paused/filtered Monitor list is independent
+    }
+
+    [Fact]
+    public async Task top_five_promote_previous_outsiders_and_break_ties_by_ordinal_name()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        h.Reader.Enqueue(Line("f.test"), Line("e.test"), Line("d.test"), Line("c.test"),
+            Line("b.test"), Line("a.test"), Line("g.test"));
+        h.Poller.Fire();
+        Assert.Equal(new[] { "a.test", "b.test", "c.test", "d.test", "e.test" }, h.Vm.TopDomains.Select(x => x.Name));
+
+        h.Reader.Enqueue(Line("G.TEST."), Line("e.test"));
+        h.Poller.Fire();
+        Assert.Equal(new[] { "e.test", "g.test", "a.test", "b.test", "c.test" }, h.Vm.TopDomains.Select(x => x.Name));
+        Assert.Equal(2, h.Vm.TopDomains[1].Count);
+    }
+
+    [Fact]
+    public async Task clear_stop_new_consent_and_external_off_reset_domains_and_search_text()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+
+        void AddDomain(string name)
+        {
+            h.Reader.Enqueue(Line(name), Line(name));
+            h.Poller.Fire();
+            Assert.Equal(new DomainQueryCount(name, 2), Assert.Single(h.Vm.TopDomains));
+            h.Vm.SearchText = name;
+        }
+
+        void AssertCleared()
+        {
+            Assert.Empty(h.Vm.TopDomains);
+            Assert.Empty(h.Vm.Rows);
+            Assert.Empty(h.Vm.SearchText);
+            Assert.Equal(QueryLogStats.Empty, h.Vm.Stats);
+        }
+
+        AddDomain("clear.test");
+        h.Vm.ClearView();
+        AssertCleared();
+        AddDomain("stop.test");
+        await h.Vm.DisableAsync(CancellationToken.None);
+        AssertCleared();
+        await EnableAndActivateAsync(h);
+        AddDomain("new.test");
+        h.Config.NextLoad = ConfigLoadResult.Ok(string.Empty, Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        AssertCleared();
+    }
+
+    [Fact]
+    public async Task clearing_memory_survives_a_failed_stop_and_incomplete_purge()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        h.Reader.Enqueue(Line("old.example"));
+        h.Poller.Fire();
+        h.Vm.SearchText = "old.example";
+        h.Config.NextLoad = ConfigLoadResult.Ok(OwnedLogConfig, Sha);
+        h.Config.SaveHandler = (_, _, _) => Task.FromResult(new ConfigSaveOutcome(ConfigSaveOutcomeKind.Rejected, "save rejected"));
+        h.Reader.PurgeSucceeds = false;
+
+        await h.Vm.DisableAsync(CancellationToken.None);
+        Assert.Empty(h.Vm.TopDomains);
+        Assert.Empty(h.Vm.SearchText);
+        Assert.False(h.Vm.LoggingActive);
+        Assert.True(h.Vm.LoggingEnabled); // existing Stop button remains available to retry
+        Assert.Contains("save rejected", h.Vm.ConfigError);
+        Assert.Contains("could not be removed", h.Vm.ConfigError);
+        Assert.DoesNotContain("old.example", h.Vm.ConfigError);
+
+        await h.Vm.LoadAsync(CancellationToken.None);
+        Assert.True(h.Poller.IsRunning);
+        Assert.False(h.Vm.LoggingActive);
+        Assert.Contains("could not be removed", h.Vm.ConfigError);
+    }
+
+    [Fact]
+    public async Task reopening_off_monitor_retries_cleanup_and_new_capture_refuses_stale_files()
+    {
+        using var h = new Harness();
+        h.Reader.PurgeSucceeds = false;
+        await h.Vm.InitializeAtLaunchAsync(CancellationToken.None);
+        Assert.Contains("could not be removed", h.Vm.ConfigError);
+        h.Vm.RequestEnable();
+        await h.Vm.ConfirmEnableAsync(CancellationToken.None);
+        Assert.False(h.Vm.LoggingActive);
+        Assert.Empty(h.Config.SaveCalls);
+        h.Reader.PurgeSucceeds = true;
+        await h.Vm.LoadAsync(CancellationToken.None);
+        Assert.Null(h.Vm.ConfigError);
+    }
+
+    [Fact]
+    public async Task disposed_capture_drops_counts_and_a_late_fetch_cannot_restore_them()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        h.Reader.Enqueue(Line("secret.test"));
+        h.Poller.Fire();
+        h.Vm.SearchText = "secret.test";
+        var gate = new TaskCompletionSource<DnsAttributionBatch?>();
+        h.Attribution.Gate = gate;
+        h.Poller.Fire();
+        h.Vm.Dispose();
+        gate.SetResult(null);
+        Assert.Empty(h.Vm.TopDomains);
+        Assert.Empty(h.Vm.SearchText);
+        Assert.Empty(h.Vm.Rows);
+        Assert.False(h.Vm.LoggingActive);
+        Assert.Equal(QueryLogStats.Empty, h.Vm.Stats);
+    }
+
+    [Fact]
+    public async Task a_callback_from_the_previous_capture_cannot_drain_or_count_the_next_capture()
+    {
+        using var h = new Harness();
+        await EnableAndActivateAsync(h);
+        var gate = new TaskCompletionSource<DnsAttributionBatch?>();
+        h.Attribution.Gate = gate;
+        h.Poller.Fire();
+        await h.Vm.DisableAsync(CancellationToken.None);
+        await EnableAndActivateAsync(h);
+        h.Reader.Enqueue(Line("fresh.test"));
+        var before = h.Reader.DrainCalls;
+        gate.SetResult(null);
+        Assert.Equal(before, h.Reader.DrainCalls);
+        Assert.Empty(h.Vm.TopDomains);
+        h.Poller.Fire();
+        Assert.Equal(new DomainQueryCount("fresh.test", 1), Assert.Single(h.Vm.TopDomains));
+    }
+
+    [Fact]
     public async Task session_stats_derive_blocked_cloaked_answered_locally_and_avg_latency()
     {
         using var h = new Harness();
@@ -850,7 +1202,7 @@ public class QueryMonitorViewModelTests
     {
         using var h = new Harness();
         await EnableAndActivateAsync(h);
-        var session = (IQueryLogSession)h.Vm;
+        var session = h.Vm;
         var changes = 0;
         session.Changed += (_, _) => changes++;
 
@@ -1005,7 +1357,7 @@ public class QueryMonitorViewModelTests
         h.Poller.Fire();
         Assert.Equal(1, h.Vm.AttributionLookupCount);
 
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'x'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         await h.Vm.DisableAsync(CancellationToken.None);
 
         Assert.Equal(0, h.Vm.AttributionLookupCount); // no domain→process residue survives the stop
@@ -1453,7 +1805,7 @@ public class QueryMonitorViewModelTests
         h.Poller.Fire();
         Assert.Equal(1, h.Vm.PendingAttributionCount);
 
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'x'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         await h.Vm.DisableAsync(CancellationToken.None);
 
         Assert.Equal(0, h.Vm.PendingAttributionCount);
@@ -1505,7 +1857,7 @@ public class QueryMonitorViewModelTests
         h.Attribution.Gate = gate;
         h.Poller.Fire(); // this fetch is still awaiting the pipe...
 
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'x'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         await h.Vm.DisableAsync(CancellationToken.None); // ...when the user stops & clears
         Assert.Equal(0, h.Vm.AttributionLookupCount);
 
@@ -1531,7 +1883,7 @@ public class QueryMonitorViewModelTests
         h.Attribution.Gate = gate;
         h.Poller.Fire(); // in flight across the whole stop → re-enable below
 
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'x'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
         await h.Vm.DisableAsync(CancellationToken.None);
         h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(string.Empty, Sha));
         h.Vm.RequestEnable();
@@ -1567,26 +1919,25 @@ public class QueryMonitorViewModelTests
     }
 
     [Fact]
-    public async Task a_tick_landing_after_stop_and_clear_still_shreds_but_leaves_no_rows_behind()
+    public async Task late_tick_after_unconfirmed_stop_discards_without_parsing()
     {
-        // The shredder is never gated — the late tick still drains (truncates) the on-disk log — but a
-        // buffer that only exists while logging is on must not be refilled by it: rows appended after
-        // "Stop & clear" would sit in memory, and on the pending list with no tick left to age them
-        // out, until some later clear.
         using var h = new Harness();
         await EnableAndActivateAsync(h);
         var gate = new TaskCompletionSource<DnsAttributionBatch?>();
         h.Attribution.Gate = gate;
         h.Poller.Fire();
 
-        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok("[query_log]\nfile = 'x'\n", Sha));
+        h.Config.LoadQueue.Enqueue(ConfigLoadResult.Ok(OwnedLogConfig, Sha));
+        h.Config.SaveHandler = (_, _, _) => Task.FromResult(
+            new ConfigSaveOutcome(ConfigSaveOutcomeKind.RestartFailed, "restart unconfirmed"));
         await h.Vm.DisableAsync(CancellationToken.None);
         var drainsBefore = h.Reader.DrainCalls;
-        h.Reader.Enqueue(Line("after-stop.example"));
+        var purgesBefore = h.Reader.PurgeCalls;
 
         gate.SetResult(null);
 
-        Assert.Equal(drainsBefore + 1, h.Reader.DrainCalls); // still shredded
+        Assert.Equal(drainsBefore, h.Reader.DrainCalls);
+        Assert.Equal(purgesBefore + 1, h.Reader.PurgeCalls);
         Assert.Equal(0, h.Vm.Stats.Queries);
         Assert.Empty(h.Vm.RecentRows(5));
         Assert.Equal(0, h.Vm.PendingAttributionCount);

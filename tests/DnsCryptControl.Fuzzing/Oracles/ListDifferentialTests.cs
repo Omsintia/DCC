@@ -11,7 +11,7 @@ namespace DnsCryptControl.Fuzzing.Oracles;
 
 /// <summary>
 /// DIFFERENTIAL oracle (Phase 6b): our <see cref="ResolverListParser.Parse"/> reads the v2 markdown resolver
-/// list (public-resolvers.md / relays.md) exactly as dnscrypt-proxy 2.1.16's <c>(*Source).parseV2</c> does
+/// list (public-resolvers.md / relays.md) as dnscrypt-proxy 2.1.20's <c>(*Source).parseV2</c> does
 /// (that function is adapted into the oracle's internal/dcp package - Source/dlog plumbing stripped, the
 /// non-deterministic stamp shuffle dropped, every parsing decision byte-for-byte the reference). A divergence
 /// would mean the app registers a different set of resolvers / names / stamps than the proxy actually loads.
@@ -24,8 +24,7 @@ namespace DnsCryptControl.Fuzzing.Oracles;
 /// whose C# counterpart is non-usable is documented STAMP-level hardening (counted, not failed - stamp
 /// faithfulness is StampDifferentialTests' job). Descriptions are compared only when the reference text is
 /// clean+within-cap, since C# sanitizes/caps them (a deliberate display-hardening difference, not a bug).
-/// Only well-formed lists (Ok=true, no format abort) are compared - our parser deliberately continues past a
-/// malformed block where the proxy aborts. See the fuzzing design notes.
+/// The comparison includes the prefix registered before a malformed block. The app retains later entries for display.
 /// </para>
 /// </summary>
 public class ListDifferentialTests
@@ -71,14 +70,16 @@ public class ListDifferentialTests
 
         foreach (var v in vectors)
         {
-            if (!v.Ok) continue; // format abort: our lenient parser continues where the proxy stops
             comparedLists++;
 
             var text = Encoding.UTF8.GetString(Convert.FromBase64String(v.InB64));
             var result = ResolverListParser.Parse(text, "");
+            if (v.Ok != (!result.WholeFileInvalid && result.ProxyWouldStopAtEntryIndex is null))
+                divergences.Add("format-abort verdict differs from parseV2");
             // Both parsers split the SAME "## " blocks; align by name (real lists have unique names, so a
             // later duplicate simply wins).
-            var csByName = result.Entries.GroupBy(e => e.Name, StringComparer.Ordinal)
+            var loaded = result.Entries.Where(e => !e.AfterSourceError).ToList();
+            var csByName = loaded.GroupBy(e => e.Name, StringComparer.Ordinal)
                                          .ToDictionary(g => g.Key, g => g.Last(), StringComparer.Ordinal);
             var goNames = new HashSet<string>(v.Entries.Select(e => e.Name), StringComparer.Ordinal);
 
@@ -105,13 +106,13 @@ public class ListDifferentialTests
 
             // Fail-open direction: a block C# would register (usable) that parseV2 did NOT emit means C#
             // accepted a stamp the reference rejected - the dangerous case.
-            foreach (var c in result.Entries.Where(e => e.HasUsableStamp))
+            foreach (var c in loaded.Where(e => e.HasUsableStamp))
                 if (!goNames.Contains(c.Name))
                     divergences.Add($"FAIL-OPEN: C# registered '{c.Name}' but parseV2 did not");
         }
 
         Assert.True(divergences.Count == 0,
-            $"{divergences.Count} resolver-list divergence(s) vs 2.1.16 parseV2 (compared {comparedLists} lists, " +
+            $"{divergences.Count} resolver-list divergence(s) vs 2.1.20 parseV2 (compared {comparedLists} lists, " +
             $"{hardeningEntries} hardening entries):{Environment.NewLine}" + string.Join(Environment.NewLine, divergences));
     }
 

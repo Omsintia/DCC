@@ -6,6 +6,7 @@ using DnsCryptControl.Ipc;
 using DnsCryptControl.Ipc.Commands;
 using DnsCryptControl.Ipc.Serialization;
 using DnsCryptControl.UI.Services;
+using DnsCryptControl.Platform;
 using DnsCryptControl.UI.Tests.Fakes;
 
 namespace DnsCryptControl.UI.Tests;
@@ -229,10 +230,18 @@ public class ConfigFileServiceTests
     private const string CandidateText = "cache = true\n";
     private static readonly string BaseSha = new('a', 64);
 
+    [Fact]
+    public async Task Normal_save_never_splits_the_write_and_restart_into_two_requests()
+    {
+        var helper = new FakeHelperClient { GetStatusHandler = _ => Status(true, IpcProtocol.Version) };
+        var result = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
+        Assert.Equal(ConfigSaveOutcomeKind.Applied, result.Kind);
+        Assert.Empty(helper.WriteConfigCalls);
+        Assert.Equal(0, helper.RestartProxyCalls);
+    }
+
     private static ConfigFileService NewSaveService(FakeHelperClient helper) =>
-        new(helper, TempPath(),
-            statusPollInterval: TimeSpan.FromMilliseconds(1),
-            statusPollTimeout: TimeSpan.FromMilliseconds(10));
+        new(helper, TempPath());
 
     private static Task<Result<StatusResponse>?> Status(bool proxyRunning, int protocolVersion) =>
         Task.FromResult<Result<StatusResponse>?>(Result<StatusResponse>.Ok(
@@ -306,114 +315,119 @@ public class ConfigFileServiceTests
     }
 
     [Fact]
-    public async Task SaveAndApply_lost_write_reply_is_HelperUnavailable_and_never_restarts()
+    public async Task Lost_reply_reads_the_same_operation_and_never_replays_the_write()
     {
         var helper = new FakeHelperClient
         {
-            WriteConfigHandler = (_, _, _) => Task.FromResult<Result?>(null),
+            ApplyConfigHandler = (_, _) => Task.FromResult<Result<ConfigApplyResult>?>(null),
+            ApplyLookupHandler = (id, _) => Task.FromResult<Result<ConfigApplyResult>?>(
+                Result<ConfigApplyResult>.Ok(new(id, ConfigApplyState.Pending))),
         };
+        var service = NewSaveService(helper);
+        var pending = await service.SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
+        var request = Assert.Single(helper.ApplyConfigCalls);
+        Assert.NotEqual(Guid.Empty, request.OperationId);
+        Assert.Equal(BaseSha, request.BaseSha256);
+        Assert.Equal(CandidateText, request.TomlText);
+        Assert.Equal(ConfigSaveOutcomeKind.Pending, pending.Kind);
+        Assert.Equal(request.OperationId, Assert.Single(helper.ApplyLookupCalls));
 
+        helper.ApplyLookupHandler = (id, _) => Task.FromResult<Result<ConfigApplyResult>?>(
+            Result<ConfigApplyResult>.Ok(new(id, ConfigApplyState.Restored, "probe failed", BaseSha)));
+        var restored = await service.SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
+        Assert.Equal(ConfigSaveOutcomeKind.Restored, restored.Kind);
+        Assert.Equal(BaseSha, restored.BaseSha256);
+        Assert.Contains("probe failed", restored.Message);
+        Assert.Single(helper.ApplyConfigCalls);
+        Assert.Equal(new[] { request.OperationId, request.OperationId }, helper.ApplyLookupCalls);
+        Assert.Equal(0, helper.RestartProxyCalls);
+    }
+
+    [Theory]
+    [InlineData(ConfigApplyState.Applied, ConfigSaveOutcomeKind.Applied)]
+    [InlineData(ConfigApplyState.Rejected, ConfigSaveOutcomeKind.Rejected)]
+    [InlineData(ConfigApplyState.Conflict, ConfigSaveOutcomeKind.Conflict)]
+    [InlineData(ConfigApplyState.RecoveryRequired, ConfigSaveOutcomeKind.RecoveryRequired)]
+    [InlineData(ConfigApplyState.RestoredUnverified, ConfigSaveOutcomeKind.RestoredUnverified)]
+    public async Task Returns_the_helpers_verified_outcome(ConfigApplyState state, ConfigSaveOutcomeKind expected)
+    {
+        var helper = new FakeHelperClient
+        {
+            ApplyConfigHandler = (p, _) => Task.FromResult<Result<ConfigApplyResult>?>(
+                Result<ConfigApplyResult>.Ok(new(p.OperationId, state, "detail"))),
+        };
         var outcome = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
-
-        Assert.Equal(ConfigSaveOutcomeKind.HelperUnavailable, outcome.Kind);
+        Assert.Equal(expected, outcome.Kind);
+        Assert.Contains("detail", outcome.Message);
+        Assert.Empty(helper.ApplyLookupCalls);
+        Assert.Empty(helper.WriteConfigCalls);
         Assert.Equal(0, helper.RestartProxyCalls);
     }
 
     [Fact]
-    public async Task SaveAndApply_conflict_surfaces_the_helper_message_verbatim()
-    {
-        const string message = "config file changed on disk since it was loaded — reload before saving";
-        var helper = new FakeHelperClient
-        {
-            WriteConfigHandler = (_, _, _) => Task.FromResult<Result?>(
-                Result.Fail(IpcErrorCode.Conflict, message)),
-        };
-
-        var outcome = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
-
-        Assert.Equal(ConfigSaveOutcomeKind.Conflict, outcome.Kind);
-        Assert.Equal(message, outcome.Message);
-        Assert.Equal(0, helper.RestartProxyCalls);
-    }
-
-    [Fact]
-    public async Task SaveAndApply_other_refusals_are_Rejected_with_the_message_verbatim()
-    {
-        const string message = "OPSEC guard: netprobe_timeout must be 0 while protection is enabled";
-        var helper = new FakeHelperClient
-        {
-            WriteConfigHandler = (_, _, _) => Task.FromResult<Result?>(
-                Result.Fail(IpcErrorCode.ValidationFailed, message)),
-        };
-
-        var outcome = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
-
-        Assert.Equal(ConfigSaveOutcomeKind.Rejected, outcome.Kind);
-        Assert.Equal(message, outcome.Message);
-        Assert.Equal(0, helper.RestartProxyCalls);
-    }
-
-    /// <summary>The write ALREADY happened when the restart reply is lost — this outcome
-    /// must NEVER be conflated with HelperUnavailable (which implies nothing changed).</summary>
-    [Fact]
-    public async Task SaveAndApply_lost_restart_reply_is_RestartFailed_not_HelperUnavailable()
+    public async Task An_unrelated_receipt_cannot_confirm_a_write_or_clear_a_newer_draft()
     {
         var helper = new FakeHelperClient
         {
-            RestartProxyHandler = _ => Task.FromResult<Result<ServiceLifecycleResponse>?>(null),
+            ApplyConfigHandler = (_, _) => Task.FromResult<Result<ConfigApplyResult>?>(Result<ConfigApplyResult>.Ok(new(Guid.NewGuid(), ConfigApplyState.Applied))),
+            ApplyLookupHandler = (_, _) => Task.FromResult<Result<ConfigApplyResult>?>(null),
         };
-
-        var outcome = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
-
-        Assert.Equal(ConfigSaveOutcomeKind.RestartFailed, outcome.Kind);
-        Assert.Contains("status unverified", outcome.Message, StringComparison.Ordinal);
-        Assert.Single(helper.WriteConfigCalls);
+        var service = NewSaveService(helper);
+        Assert.Equal(ConfigSaveOutcomeKind.Unknown, (await service.SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None)).Kind);
+        helper.ApplyLookupHandler = (id, _) => Task.FromResult<Result<ConfigApplyResult>?>(Result<ConfigApplyResult>.Ok(new(id, ConfigApplyState.Applied)));
+        Assert.Equal(ConfigSaveOutcomeKind.Conflict, (await service.SaveAndApplyAsync("cache = false", BaseSha, CancellationToken.None)).Kind);
+        Assert.Single(helper.ApplyConfigCalls);
     }
 
     [Fact]
-    public async Task SaveAndApply_failed_restart_result_is_RestartFailed()
+    public async Task New_client_discovers_the_active_ID_and_an_ambiguous_restore_only_reads_back()
     {
+        var id = Guid.NewGuid();
+        var current = ConfigApplyState.RecoveryRequired;
         var helper = new FakeHelperClient
         {
-            RestartProxyHandler = _ => Task.FromResult<Result<ServiceLifecycleResponse>?>(
-                Result<ServiceLifecycleResponse>.Fail(IpcErrorCode.OperationFailed, "service restart timed out")),
+            ApplyLookupHandler = (_, _) => Task.FromResult<Result<ConfigApplyResult>?>(Result<ConfigApplyResult>.Ok(new(id, current))),
+            RestoreApplyHandler = (_, _) =>
+            {
+                current = ConfigApplyState.RestoredUnverified;
+                return Task.FromResult<Result<ConfigApplyResult>?>(null);
+            },
         };
-
-        var outcome = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
-
-        Assert.Equal(ConfigSaveOutcomeKind.RestartFailed, outcome.Kind);
-    }
-
-    /// <summary>§7.3: restart succeeded but the proxy never reports running before the
-    /// (injectable, 10 ms here) timeout — the config was saved but appears rejected by
-    /// the proxy. Distinct outcome, never green.</summary>
-    [Fact]
-    public async Task SaveAndApply_proxy_never_running_is_ProxyRejected_after_timeout()
-    {
-        var helper = new FakeHelperClient
-        {
-            GetStatusHandler = _ => Status(proxyRunning: false, IpcProtocol.Version),
-        };
-
-        var outcome = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
-
-        Assert.Equal(ConfigSaveOutcomeKind.ProxyRejected, outcome.Kind);
-        Assert.NotNull(outcome.Message);
-        Assert.Single(helper.WriteConfigCalls);
-        Assert.Equal(1, helper.RestartProxyCalls);
+        using var service = NewSaveService(helper);
+        Assert.Equal(id, (await service.CheckApplyAsync(null, CancellationToken.None)).OperationId);
+        Assert.Empty(helper.RestoreApplyCalls);
+        Assert.Equal(ConfigSaveOutcomeKind.RestoredUnverified, (await service.RestoreApplyAsync(id, CancellationToken.None)).Kind);
+        Assert.Equal(id, Assert.Single(helper.RestoreApplyCalls));
+        // A terminal ID stays read-only even if a user submits an old confirmation.
+        Assert.Equal(ConfigSaveOutcomeKind.RestoredUnverified, (await service.RestoreApplyAsync(id, CancellationToken.None)).Kind);
+        Assert.Single(helper.RestoreApplyCalls);
+        Assert.Empty(helper.ApplyConfigCalls);
     }
 
     [Fact]
-    public async Task SaveAndApply_happy_path_is_Applied_with_the_exact_text_and_sha()
+    public async Task Small_raw_text_that_expands_past_one_MiB_in_the_wire_envelope_never_reaches_apply()
     {
         var helper = new FakeHelperClient();
+        using var service = NewSaveService(helper);
+        var text = "#" + new string('"', 200_000);
+        Assert.True(Encoding.UTF8.GetByteCount(text) < IpcSerializer.MaxConfigRequestBytes);
+        Assert.Equal(ConfigSaveOutcomeKind.TooLarge, (await service.SaveAndApplyAsync(text, BaseSha, CancellationToken.None)).Kind);
+        Assert.Empty(helper.ApplyConfigCalls);
+    }
 
-        var outcome = await NewSaveService(helper).SaveAndApplyAsync(CandidateText, BaseSha, CancellationToken.None);
-
-        Assert.Equal(ConfigSaveOutcomeKind.Applied, outcome.Kind);
-        var call = Assert.Single(helper.WriteConfigCalls);
-        Assert.Equal(CandidateText, call.TomlText);
-        Assert.Equal(BaseSha, call.BaseSha256);
-        Assert.Equal(1, helper.RestartProxyCalls);
+    [Fact]
+    public async Task An_unreadable_journal_is_distinct_from_an_empty_history()
+    {
+        var helper = new FakeHelperClient
+        {
+            ApplyLookupHandler = (_, _) => Task.FromResult<Result<ConfigApplyResult>?>(
+                Result<ConfigApplyResult>.Ok(new(Guid.Empty, ConfigApplyState.RecoveryRequired, "Cannot read the journal."))),
+        };
+        using var service = NewSaveService(helper);
+        var outcome = await service.CheckApplyAsync(null, CancellationToken.None);
+        Assert.Equal(ConfigSaveOutcomeKind.RecoveryRequired, outcome.Kind);
+        Assert.Null(outcome.OperationId);
+        Assert.Equal("Cannot read the journal.", outcome.Message);
+        Assert.Empty(helper.RestoreApplyCalls);
     }
 }

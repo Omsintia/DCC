@@ -2,8 +2,10 @@ using System;
 using System.IO;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
+using DnsCryptControl.Core.Toml;
 using DnsCryptControl.Platform;
 using DnsCryptControl.Service.State;
+using DnsCryptControl.Service.Windows;
 
 namespace DnsCryptControl.Service.Supplychain;
 
@@ -24,10 +26,15 @@ public sealed class BinaryIntegrityGate
         _paths = paths; _record = record;
     }
 
-    public PlatformResult Verify()
+    public PlatformResult Verify() => Verify(out _);
+
+    internal PlatformResult Verify(out InstalledBinaryRecord? verifiedRecord)
     {
+        verifiedRecord = null;
         try
         {
+            ManagedTransactionStorage.CheckPath(_paths.BaseDir);
+            ManagedTransactionStorage.CheckPath(_paths.ProxyExeFile);
             var exeExists = File.Exists(_paths.ProxyExeFile);
             var rec = _record.Load();
 
@@ -35,9 +42,13 @@ public sealed class BinaryIntegrityGate
                 return PlatformResult.Ok(); // fresh: nothing installed yet.
             if (!exeExists)
                 return PlatformResult.Fail(PlatformErrorKind.NotFound, "recorded binary is missing.");
+            ManagedFilePermissions.VerifyTrustedDirectory(_paths.BaseDir);
             if (rec is null)
                 return PlatformResult.Fail(PlatformErrorKind.OperationFailed, "installed binary has no integrity record (refusing to launch unverified exe).");
+            if (rec.Sha256Hex is not { Length: 64 })
+                return PlatformResult.Fail(PlatformErrorKind.OperationFailed, "installed binary record has no valid SHA-256 digest.");
 
+            _ = ManagedFilePermissions.ReadTrustedFileAccess(_paths.ProxyExeFile);
             string actual;
             using (var fs = new FileStream(_paths.ProxyExeFile, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var sha = SHA256.Create())
@@ -48,9 +59,21 @@ public sealed class BinaryIntegrityGate
                 System.Text.Encoding.ASCII.GetBytes(actual),
                 System.Text.Encoding.ASCII.GetBytes(expected));
 
-            return equal
-                ? PlatformResult.Ok()
-                : PlatformResult.Fail(PlatformErrorKind.OperationFailed, "installed binary hash does not match the verified record.");
+            if (!equal)
+                return PlatformResult.Fail(PlatformErrorKind.OperationFailed, "installed binary hash does not match the verified record.");
+            if (rec.Tag != EasyCryptRouteProbe.CapableTag && File.Exists(_paths.ConfigFile))
+            {
+                ManagedTransactionStorage.CheckPath(_paths.ConfigFile);
+                using var input = new FileStream(_paths.ConfigFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (input.Length > 8 * 1024 * 1024)
+                    return PlatformResult.Fail(PlatformErrorKind.InvalidArgument, "The configuration is too large to verify engine compatibility.");
+                using var reader = new StreamReader(input);
+                var doc = TomlConfigDocument.Parse(reader.ReadToEnd());
+                if (doc.GetRaw(EasyCryptEngineStatus.ModeKey) is not null)
+                    return PlatformResult.Fail(PlatformErrorKind.InvalidArgument, "The saved Easy Crypt policy requires its matching proxy engine.");
+            }
+            verifiedRecord = rec;
+            return PlatformResult.Ok();
         }
         catch (IOException ex) { return PlatformResult.Fail(PlatformErrorKind.OperationFailed, ex.Message); }
         catch (UnauthorizedAccessException ex) { return PlatformResult.Fail(PlatformErrorKind.OperationFailed, ex.Message); }

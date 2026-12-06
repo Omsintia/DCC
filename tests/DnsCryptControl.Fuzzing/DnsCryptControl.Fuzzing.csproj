@@ -5,12 +5,12 @@
     `dotnet test` (honours the repo's Category!=ManualIntegration filter). Targets are tagged
     [Trait("Category","Fuzz")] so CI can run a quick smoke pass on PR and a deep pass nightly.
     Starts Core-only; project references to Ipc/Service/UI/Platform are added as their targets
-    land (adding UI/Service retargets this to net8.0-windows — see the phase-6 design spec).
+    land (adding UI/Service retargets this to net10.0-windows — see the phase-6 design spec).
   -->
   <PropertyGroup>
-    <!-- net8.0-windows so the harness can reference the WPF UI + the Windows helper (Service/Platform)
+    <!-- net10.0-windows so the harness can reference the WPF UI + the Windows helper (Service/Platform)
          for the Service/UI-layer targets (minisign, zip, config-store, state-stores, log_file sink). -->
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>

@@ -86,6 +86,8 @@ public class BootReconcilerTests : IDisposable
         public void Add(FirewallRuleDescriptor rule) { AddCalls++; Rules.Add(rule); }
         public void Remove(string name) => Rules.RemoveAll(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase));
         public IReadOnlyCollection<string> ListNames() => Rules.Select(r => r.Name).ToList();
+        public bool? CanEnforceLocalRules() => true;
+        public bool AreRulesEffective(IReadOnlyCollection<FirewallRuleDescriptor> rules) => rules.All(Rules.Contains);
     }
 
     // A safety check that reports the active proxy config is NOT safe under a port-53 block.
@@ -115,7 +117,8 @@ public class BootReconcilerTests : IDisposable
         public PlatformResult PlaceOdohSourceCaches() => PlatformResult.Ok();
     }
 
-    private (BootReconciler r, FakeAdapters a, FakeKillSwitch k, FakeLeak l, FakeProxy p, FakeSeedConfigStore c) Build(ProtectionState saved)
+    private (BootReconciler r, FakeAdapters a, FakeKillSwitch k, FakeLeak l, FakeProxy p, FakeSeedConfigStore c) Build(ProtectionState saved,
+        Func<bool, PlatformResult<bool>>? pending = null)
     {
         var store = new ProtectionStateStore(StateFile);
         store.Save(saved);
@@ -124,8 +127,25 @@ public class BootReconcilerTests : IDisposable
         var l = new FakeLeak();
         var p = new FakeProxy();
         var c = new FakeSeedConfigStore();
-        var r = new BootReconciler(store, a, k, l, p, c, NullLogger<BootReconciler>.Instance);
+        var r = new BootReconciler(store, a, k, l, p, c, NullLogger<BootReconciler>.Instance, pending);
         return (r, a, k, l, p, c);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Pending_apply_is_reconciled_even_unprotected_and_owns_the_single_proxy_lifecycle(bool enabled)
+    {
+        var calls = new List<bool>();
+        var (boot, adapters, _, _, proxy, _) = Build(new ProtectionState(enabled, false, false), intent =>
+        {
+            calls.Add(intent);
+            return PlatformResult<bool>.Ok(true);
+        });
+        boot.Reconcile();
+        Assert.Equal(new[] { enabled }, calls);
+        Assert.Empty(proxy.Calls);
+        Assert.Equal(enabled, adapters.Calls.Contains(nameof(IDnsAdapterConfigurator.ReassertLoopback)));
     }
 
     private BootReconciler BuildWithProxy(ProtectionState saved, IProxyServiceController proxy)
@@ -155,7 +175,7 @@ public class BootReconcilerTests : IDisposable
         var inner = new FakeProxy();
         var gated = new IntegrityGatedProxyServiceController(
             inner, new BinaryIntegrityGate(paths, record), new FakeSeedConfigStore(),
-            NullLogger<IntegrityGatedProxyServiceController>.Instance);
+            NullLogger<IntegrityGatedProxyServiceController>.Instance, launch => launch());
 
         var r = BuildWithProxy(new ProtectionState(true, false, false), gated);
         var ex = Record.Exception(() => r.Reconcile());
@@ -243,6 +263,43 @@ public class BootReconcilerTests : IDisposable
     // exactly like the interactive one. This drives the REAL FirewallKillSwitch through Reconcile() with a
     // tampered ProtectionState(on, killswitch on, leak off) and an unsafe config, and proves ZERO rules are
     // armed and nothing throws. No product change — the gate already covers this path.
+    [Fact]
+    public void Corrupt_shared_backup_survives_boot_and_policy_verbs_while_proxy_recovery_runs()
+    {
+        var path = Path.Combine(_temp, "backup.json");
+        File.WriteAllText(path, "{truncated");
+        var backup = new DnsBackupStore(path);
+        var os = new Fakes.InMemoryRegistryRoot();
+        var rules = new CountingRuleStore();
+        var kill = new FirewallKillSwitch(rules, backup, new SafeBootConfig());
+        var leak = new RegistryLeakMitigationPolicy(os, backup, () => RebootAdvisory.Recommended);
+        var browser = new BrowserDohPolicy(os, backup);
+        var intent = new ProtectionStateStore(StateFile);
+        intent.Save(new(true, true, true));
+        var proxy = new FakeProxy();
+        var config = new FakeSeedConfigStore();
+        var reconciler = new BootReconciler(intent, new FakeAdapters { FailReassert = PlatformErrorKind.OperationFailed },
+            kill, leak, proxy, config, NullLogger<BootReconciler>.Instance);
+        reconciler.Reconcile();
+        Assert.Equal("{truncated", File.ReadAllText(path));
+        Assert.Equal(0, rules.AddCalls);
+        Assert.False(leak.AreLeakMitigationsEnabled());
+        Assert.Equal(1, config.EnsureCalls);
+        Assert.Contains(nameof(IProxyServiceController.Start), proxy.Calls);
+        foreach (bool enable in new[] { true, false })
+        {
+            Assert.False(kill.SetKillSwitch(enable).Success);
+            Assert.False(leak.SetLeakMitigations(enable).Success);
+            Assert.False(browser.SetBrowserDohPolicy(enable).Success);
+            Assert.Equal("{truncated", File.ReadAllText(path));
+        }
+    }
+
+    private sealed class SafeBootConfig : IProxyConfigSafetyCheck
+    {
+        public (bool Safe, string? Reason) IsSafeUnderPort53Block() => (true, null);
+    }
+
     [Fact]
     public void Reconcile_killSwitchOn_butConfigUnsafe_armsNoRules_andDoesNotThrow()
     {

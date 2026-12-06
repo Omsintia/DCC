@@ -9,7 +9,7 @@ namespace DnsCryptControl.Fuzzing.Oracles;
 
 /// <summary>
 /// DIFFERENTIAL oracle (Phase 6b): every input in Corpus/stamp/oracle-vectors.jsonl was parsed by the EXACT
-/// dnscrypt-proxy 2.1.16 stamp parser (github.com/jedisct1/go-dnsstamps, pinned in tools/oracles/go.mod)
+/// dnscrypt-proxy 2.1.20 vendored stamp parser (github.com/jedisct1/go-dnsstamps at 6579dc73e4a2)
 /// via oracle.exe, and its verdict frozen. We re-parse each with our hand-ported <see cref="ServerStampParser"/>
 /// and assert the SAFETY-critical invariant:
 /// <para>
@@ -21,7 +21,7 @@ namespace DnsCryptControl.Fuzzing.Oracles;
 /// The reverse - reference accepts, we reject - is our DOCUMENTED hardening (stricter base64url, exactly-
 /// 32-byte pubkey, UTF-8/control-char rejection, canonical-IP requirement); it is counted, not failed.
 /// Runs offline from the frozen vectors (no Go toolchain in CI); refresh them by re-running oracle.exe over
-/// Corpus/stamp/seeds.txt (see tools/oracles/README.md).
+/// Corpus/stamp/seeds.txt with the stamp oracle linked against that vendored revision.
 /// </summary>
 public class StampDifferentialTests
 {
@@ -58,7 +58,7 @@ public class StampDifferentialTests
 
     [Fact]
     [Trait("Category", "Fuzz")]
-    public void CSharp_accept_agrees_with_the_2_1_16_reference()
+    public void CSharp_accept_agrees_with_the_2_1_20_reference()
     {
         var vectors = LoadVectors();
         Assert.NotEmpty(vectors); // the frozen corpus must be present + copied next to the test assembly
@@ -77,7 +77,7 @@ public class StampDifferentialTests
 
             if (!v.Ok)
             {
-                divergences.Add($"FAIL-OPEN: we accepted, 2.1.16 rejected [{v.Err}]: {v.In}");
+                divergences.Add($"FAIL-OPEN: we accepted, 2.1.20 rejected [{v.Err}]: {v.In}");
                 continue;
             }
 
@@ -87,7 +87,7 @@ public class StampDifferentialTests
         }
 
         Assert.True(divergences.Count == 0,
-            $"{divergences.Count} unexplained stamp divergence(s) vs dnscrypt-proxy 2.1.16 " +
+            $"{divergences.Count} unexplained stamp divergence(s) vs dnscrypt-proxy 2.1.20 " +
             $"(agreed={agreed}, hardening-rejections={hardeningRejections}):{Environment.NewLine}" +
             string.Join(Environment.NewLine, divergences));
     }
@@ -102,16 +102,23 @@ public class StampDifferentialTests
         if ((int)s.Protocol != v.Proto) return $"proto {(int)s.Protocol}!={v.Proto}";
         if (s.Props != v.Props) return $"props {s.Props}!={v.Props}";
 
-        // Probe address: only when we produced an IP literal (hostname-only stamps carry no probe target,
-        // and the reference's ServerAddrStr for those is not a dial target). The reference appends the
-        // per-type default port and brackets IPv6, so reconstruct the same shape.
-        if (s.AddressIp is not null)
+        // DNSCrypt, DNSCrypt relay, and plain DNS carry the port in ServerAddrStr.
+        // Other protocols keep it in ProviderName and use an optional bare IP as an address hint.
+        var addr = s.AddressIp ?? "";
+        if (addr.Contains(':')) addr = $"[{addr}]";
+        if (s.Protocol is StampProtocol.DnsCrypt or StampProtocol.PlainDns or StampProtocol.DnsCryptRelay)
         {
-            var expected = s.AddressIp.Contains(':', StringComparison.Ordinal)
-                ? $"[{s.AddressIp}]:{s.Port}"
-                : $"{s.AddressIp}:{s.Port}";
-            if (!string.Equals(expected, v.Addr, StringComparison.Ordinal)) return $"addr {expected}!={v.Addr}";
+            addr += $":{s.Port}";
         }
+        else
+        {
+            var port = s.Protocol is StampProtocol.DoT or StampProtocol.DoQ ? 853 : 443;
+            var colon = v.Provider.LastIndexOf(':');
+            if (colon >= 0 && colon > v.Provider.LastIndexOf(']'))
+                port = int.Parse(v.Provider[(colon + 1)..], System.Globalization.CultureInfo.InvariantCulture);
+            if (s.Port != port) return $"port {s.Port}!={port}";
+        }
+        if (!string.Equals(addr, v.Addr, StringComparison.Ordinal)) return $"addr {addr}!={v.Addr}";
 
         var pk = s.PublicKey is null ? "" : Convert.ToHexString(s.PublicKey).ToLowerInvariant();
         if (!string.Equals(pk, v.Pk, StringComparison.Ordinal)) return "pk";

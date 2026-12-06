@@ -35,6 +35,7 @@ public static class OpsecConfigRules
 
     /// <summary>Suffix marking a plaintext DNS endpoint (host:53) in address-shaped values.</summary>
     private const string PlaintextDnsPortSuffix = ":53";
+    private const string DefaultStartupEndpoint = "8.8.8.8:53";
 
     /// <summary>
     /// Evaluates every OPSEC rule against <paramref name="doc"/> and returns ALL concerns
@@ -59,9 +60,9 @@ public static class OpsecConfigRules
         var concerns = new List<OpsecConcern>();
         CheckNetprobeTimeout(doc, concerns);
         CheckIgnoreSystemDns(doc, concerns);
-        CheckBootstrapResolvers(doc, concerns);
+        var fallbackProbe = CheckBootstrapResolvers(doc, concerns);
         CheckListenAddresses(doc, concerns);
-        CheckNetprobeAddress(doc, concerns);
+        CheckNetprobeAddress(doc, fallbackProbe, concerns);
         return concerns;
     }
 
@@ -104,25 +105,39 @@ public static class OpsecConfigRules
 
     /// <summary>
     /// No <c>bootstrap_resolvers</c> entry may end in :53 (plaintext bootstrap — blocked by
-    /// the kill switch, stranding resolver-list refreshes). An ABSENT key is safe: with no
-    /// bootstrap configured, IP-embedded stamps and cached lists cover startup.
+    /// the kill switch, stranding resolver-list refreshes). An absent key leaves the engine's
+    /// compiled bootstrap endpoint in effect. Keep that advisory for existing configurations.
+    /// Return the endpoint the proxy probes when netprobe_address is unset.
     /// DELIBERATE TIGHTENING (A3, documented in the phase-5b plan): a key that is PRESENT
     /// but not a clean string array (wrong type or mixed element types) is a
     /// KillSwitchCritical "malformed" concern. The pre-5b guard silently SKIPPED that case
     /// (TryGetStringArray returned false and the check passed) — but an unreadable value
     /// can hide a plaintext :53 bootstrap, so it now fails closed.
     /// </summary>
-    private static void CheckBootstrapResolvers(TomlConfigDocument doc, List<OpsecConcern> concerns)
+    private static string? CheckBootstrapResolvers(TomlConfigDocument doc, List<OpsecConcern> concerns)
     {
-        if (doc.GetRaw("bootstrap_resolvers") is null)
-            return; // absent = safe
-
-        if (!doc.TryGetStringArray("bootstrap_resolvers", out var resolvers))
+        string key = "bootstrap_resolvers";
+        if (doc.GetRaw(key) is null)
         {
-            concerns.Add(new OpsecConcern(BootstrapResolverOn53RuleId, "bootstrap_resolvers",
-                "bootstrap_resolvers is malformed (expected an array of strings) — unreadable values fail closed",
+            concerns.Add(new OpsecConcern(BootstrapResolverOn53RuleId, key,
+                $"With {key} unset, the proxy can use its plaintext bootstrap resolver at {DefaultStartupEndpoint}. The kill switch blocks remote port 53.",
+                OpsecConcernSeverity.Advisory));
+            return DefaultStartupEndpoint;
+        }
+
+        // config_loader.go consults the legacy alias only when the modern list is empty.
+        bool readable = doc.TryGetStringArray(key, out var resolvers);
+        if (readable && resolvers.Count == 0 && doc.GetRaw("fallback_resolvers") is not null)
+        {
+            key = "fallback_resolvers";
+            readable = doc.TryGetStringArray(key, out resolvers);
+        }
+        if (!readable)
+        {
+            concerns.Add(new OpsecConcern(BootstrapResolverOn53RuleId, key,
+                $"{key} is malformed (expected an array of strings) — unreadable values fail closed",
                 OpsecConcernSeverity.KillSwitchCritical));
-            return;
+            return null;
         }
 
         foreach (var entry in resolvers)
@@ -134,11 +149,12 @@ public static class OpsecConfigRules
             // (proven end-to-end behind an ARMED kill switch — M102/N41). Exempt loopback; flag only remote :53.
             if (entry.EndsWith(PlaintextDnsPortSuffix, StringComparison.Ordinal) && !IsLoopbackEndpoint(entry))
             {
-                concerns.Add(new OpsecConcern(BootstrapResolverOn53RuleId, "bootstrap_resolvers",
-                    $"bootstrap_resolvers contains a plaintext port-53 entry: '{entry}'",
+                concerns.Add(new OpsecConcern(BootstrapResolverOn53RuleId, key,
+                    $"{key} contains a plaintext port-53 entry: '{entry}'",
                     OpsecConcernSeverity.KillSwitchCritical));
             }
         }
+        return resolvers.Count > 0 ? resolvers[0] : DefaultStartupEndpoint;
     }
 
     /// <summary>
@@ -193,22 +209,36 @@ public static class OpsecConfigRules
 
     /// <summary>
     /// Advisory only: with <c>netprobe_timeout = 0</c> the probe never fires, but a
-    /// <c>netprobe_address</c> ending :53 is a landmine if the probe is ever re-enabled.
+    /// remote entry on port 53 in <c>netprobe_address</c> would receive an unencrypted
+    /// connectivity probe if the probe is re-enabled.
     /// A non-string value cannot end in :53 and its wrong TYPE is a schema Error
     /// (<c>ConfigValidator</c> flags known-key type mismatches) — no advisory duplicated here.
     /// </summary>
-    private static void CheckNetprobeAddress(TomlConfigDocument doc, List<OpsecConcern> concerns)
+    private static void CheckNetprobeAddress(TomlConfigDocument doc, string? fallbackProbe, List<OpsecConcern> concerns)
     {
-        if (!doc.TryGetString("netprobe_address", out var address) || address is null)
+        doc.TryGetString("netprobe_address", out var address);
+        if (address is null && doc.GetRaw("netprobe_address") is not null)
             return;
-
-        // Same loopback exemption as bootstrap_resolvers: a loopback :53 netprobe_address ('127.0.0.1:53')
-        // never leaves the machine even if the probe re-enables, so it is not a plaintext-leak landmine.
-        if (address.EndsWith(PlaintextDnsPortSuffix, StringComparison.Ordinal) && !IsLoopbackEndpoint(address))
+        var implicitAddress = string.IsNullOrEmpty(address);
+        if (implicitAddress)
         {
-            concerns.Add(new OpsecConcern(NetprobeAddressOn53RuleId, "netprobe_address",
-                $"netprobe_address targets port 53 ('{address}') — if the netprobe is ever re-enabled it would probe over plaintext DNS",
-                OpsecConcernSeverity.Advisory));
+            if (fallbackProbe is null || (doc.TryGetLong("netprobe_timeout", out var timeout) && timeout == 0))
+                return;
+            address = fallbackProbe;
+        }
+
+        // dnscrypt-proxy's resolveNetprobeAddresses trims each comma-separated endpoint.
+        foreach (var endpoint in address!.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (endpoint.EndsWith(PlaintextDnsPortSuffix, StringComparison.Ordinal) && !IsLoopbackEndpoint(endpoint))
+            {
+                concerns.Add(new OpsecConcern(NetprobeAddressOn53RuleId, "netprobe_address",
+                    implicitAddress
+                        ? $"The startup connectivity probe defaults to '{endpoint}' and can send an unencrypted UDP packet to this remote DNS port."
+                        : $"netprobe_address includes '{endpoint}'. Enabling the connectivity probe can send an unencrypted UDP packet to this remote DNS port.",
+                    OpsecConcernSeverity.Advisory));
+                return;
+            }
         }
     }
 }

@@ -27,6 +27,7 @@ public sealed class IpcPipeClient : IAsyncDisposable
 {
     private readonly string _pipeName;
     private readonly Func<SafePipeHandle, bool> _ownerIsSystem;
+    private volatile bool _disposed;
 
     public IpcPipeClient() : this(PipeNames.Helper) { }
 
@@ -47,6 +48,7 @@ public sealed class IpcPipeClient : IAsyncDisposable
     public async Task<string?> SendAsync(string requestJson, TimeSpan timeout, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(requestJson);
+        if (_disposed) return null;
 
         // One-shot server => one-shot connection: every call gets its own fresh stream,
         // used exactly once, and disposed before returning. Nothing is ever cached/reused
@@ -110,7 +112,7 @@ public sealed class IpcPipeClient : IAsyncDisposable
         }
         catch (ObjectDisposedException)
         {
-            return null; // concurrent dispose during in-flight send: fail closed
+            return null; // transport handle no longer available: fail closed
         }
         finally
         {
@@ -121,5 +123,10 @@ public sealed class IpcPipeClient : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask; // nothing to dispose: SendAsync owns its stream per call
+    public ValueTask DisposeAsync()
+    {
+        // Reject later sends. A send already in progress owns and releases its own stream.
+        _disposed = true;
+        return ValueTask.CompletedTask;
+    }
 }

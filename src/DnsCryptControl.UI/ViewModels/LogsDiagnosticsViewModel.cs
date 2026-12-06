@@ -73,9 +73,7 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
     [ObservableProperty]
     private string _helperBuild = string.Empty;
 
-    /// <summary>The active resolver display name (the config's first <c>server_names</c> entry), read via
-    /// the SAME <see cref="IActiveResolverReader"/> the Dashboard uses so the two views never disagree
-    /// (null when the config has none / is unreadable).</summary>
+    /// <summary>The sole eligible configured resolver, using the same display reader as the Dashboard.</summary>
     [ObservableProperty]
     private string? _activeResolver;
 
@@ -108,6 +106,9 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
     /// <summary>The verbatim reason the last capture-toggle write failed, or null on success.</summary>
     [ObservableProperty]
     private string? _configError;
+
+    [ObservableProperty]
+    private string? _nameListRecoveryMessage;
 
     public LogsDiagnosticsViewModel(
         IHelperClient helper,
@@ -159,12 +160,8 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
         }
 
         var captureSnapshot = await Task.Run(LoadCaptureState, ct).ConfigureAwait(false);
-        // FIX 5e-VM-1: the active-resolver display name is a CONFIG value (server_names[0]), read via the
-        // SAME UI-side reader the Dashboard uses — NOT the helper's StatusResponse.ActiveResolver, which
-        // came back empty and made the Logs health show "(none)" while the Dashboard showed the real
-        // resolver (a §1.2 mismatch). We are off the UI thread here (ConfigureAwait(false)); the read is a
-        // quick, fail-closed file read.
-        var resolverName = _resolverReader.ReadPrimaryName();
+        // Use the same saved resolver selection as the Dashboard.
+        var resolverName = await Task.Run(() => _resolverReader.ReadPrimaryEntry()?.Name, ct).ConfigureAwait(false);
 
         _ui.Post(() =>
         {
@@ -343,11 +340,13 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
     private CaptureState LoadCaptureState()
     {
         string? logFile = null;
+        string? recovery = null;
         try
         {
             var load = _configFile.Load();
             if (load.Success && load.Text is not null)
             {
+                recovery = Core.Rules.NameListRecoveryNotice.ReadMessage(load.Text);
                 var doc = Core.Toml.TomlConfigDocument.Parse(load.Text);
                 if (!doc.HasErrors && doc.TryGetString("log_file", out var value) && !string.IsNullOrEmpty(value))
                 {
@@ -362,7 +361,7 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
 
         if (logFile is null)
         {
-            return new CaptureState(false, null, Array.Empty<string>());
+            return new CaptureState(false, null, Array.Empty<string>(), recovery);
         }
 
         // Confine the (untrusted) config log_file to the proxy dir before reading it: a crafted log_file
@@ -370,12 +369,13 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
         // (finding 2026-07-08). The path shown to the user stays the raw config value; only the READ is guarded.
         var safePath = LogFilePathGuard.ConfineToBase(logFile, _proxyLogBaseDir);
         var tail = safePath is null ? Array.Empty<string>() : _logTail.ReadTail(safePath, TailLineCap);
-        return new CaptureState(true, logFile, tail);
+        return new CaptureState(true, logFile, tail, recovery);
     }
 
     /// <summary>Publishes a loaded capture state onto the observable surfaces (UI-thread-affine).</summary>
     private void ApplyCaptureState(CaptureState state)
     {
+        NameListRecoveryMessage = state.Recovery;
         ProxyLogCaptured = state.Captured;
         ProxyLogPath = state.LogPath;
         NotCapturedBanner = state.Captured ? null : NotCapturedBannerText;
@@ -414,7 +414,7 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
         sb.Append("Protection enabled: ").AppendLine(ProtectionEnabled ? "yes" : "no");
         sb.Append("Kill switch enabled: ").AppendLine(KillSwitchEnabled ? "yes" : "no");
         sb.Append("Leak mitigations enabled: ").AppendLine(LeakMitigationsEnabled ? "yes" : "no");
-        sb.Append("Active resolver: ").AppendLine(string.IsNullOrEmpty(ActiveResolver) ? "(none)" : ActiveResolver);
+        sb.Append("Configured resolver: ").AppendLine(ActiveResolver ?? "(no single resolver identified)");
         sb.AppendLine();
         sb.Append("Proxy log capture: ").AppendLine(ProxyLogCaptured ? "on" : "off");
         sb.AppendLine();
@@ -435,7 +435,7 @@ public sealed partial class LogsDiagnosticsViewModel : ObservableObject
     private const long DefaultLogLevel = 2;
 
     /// <summary>An off-thread snapshot of the capture state (whether <c>log_file</c> is set + its tail).</summary>
-    private sealed record CaptureState(bool Captured, string? LogPath, IReadOnlyList<string> Tail);
+    private sealed record CaptureState(bool Captured, string? LogPath, IReadOnlyList<string> Tail, string? Recovery);
 
     /// <summary>The result of preparing a capture-toggle config write.</summary>
     private sealed record CaptureWriteResult(bool Success, string? CandidateText, string? BaseSha256, string? Error)

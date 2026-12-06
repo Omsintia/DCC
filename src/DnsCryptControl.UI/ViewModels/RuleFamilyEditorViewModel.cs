@@ -211,7 +211,7 @@ public sealed partial class RuleFamilyEditorViewModel : ObservableObject, IDispo
     /// <summary>Perf guard threshold (5d-VM-4): past ~1 MiB the editor stops listing line-by-line —
     /// building hundreds of thousands of row VMs froze the UI on paste. DECOUPLED from the transport
     /// cap since v5 (<see cref="IpcSerializer.MaxBytes"/>, 16 MiB): a body between this guard and the
-    /// cap still SAVES verbatim (the helper line-validates it; the proxy skips lines it can't parse) —
+    /// cap is sent verbatim to the helper for validation —
     /// it just isn't itemised here. <see cref="PublishOversize"/> words the summary per tier.</summary>
     private const int OversizeParseSkipChars = 1_048_576;
 
@@ -360,7 +360,7 @@ public sealed partial class RuleFamilyEditorViewModel : ObservableObject, IDispo
         RawParseState = RawParseState.Clean;
         Summary = length > IpcSerializer.MaxBytes
             ? $"{length:N0} characters — too large to send to the helper ({IpcSerializer.MaxBytes / 1_048_576} MiB per-request limit); Save will refuse it. Split the list."
-            : $"{length:N0} characters — too large to list line-by-line; Save sends it as-is if it fits the {IpcSerializer.MaxBytes / 1_048_576} MiB request limit (the helper checks each line; the proxy skips lines it can't parse).";
+            : $"{length:N0} characters — too large to list line-by-line. Save sends it as-is for validation if it fits the {IpcSerializer.MaxBytes / 1_048_576} MiB request limit.";
     }
 
     /// <summary>Content-derived summary (IC-16): rule/comment counts + invalid-LINE count over the
@@ -409,6 +409,12 @@ public sealed partial class RuleFamilyEditorViewModel : ObservableObject, IDispo
         }
 
         IsDirty = true;
+        RefreshValidation();
+    }
+
+    /// <summary>Recheck the current text off-thread after an edit or a change to its configuration.</summary>
+    internal void RefreshValidation()
+    {
         RawParseState = RawParseState.Pending;
         RestartDebounce();
     }

@@ -40,38 +40,27 @@ public class DashboardViewModelTests
 
     private sealed class FakeResolverReader : IActiveResolverReader
     {
-        public string? Name { get; set; }
+        public ResolverListEntry? Entry { get; set; }
 
-        public string? ReadPrimaryName() => Name;
-    }
-
-    /// <summary>5h: cached-list fake for the Active-Resolver panel lookup. Empty by default.</summary>
-    private sealed class FakeListReader : IResolverListReader
-    {
-        public IReadOnlyList<ResolverListSnapshot> Snapshots { get; set; } = Array.Empty<ResolverListSnapshot>();
-
-        public int ReadAllCalls { get; private set; }
-
-        public IReadOnlyList<ResolverListSnapshot> ReadAll()
-        {
-            ReadAllCalls++;
-            return Snapshots;
-        }
+        public ResolverListEntry? ReadPrimaryEntry() => Entry;
     }
 
     /// <summary>Phase 5i: fake shared query-log session driving the Dashboard KPIs + Live Activity.</summary>
     private sealed class FakeQueryLogSession : IQueryLogSession
     {
         public bool LoggingActive { get; set; }
+        public bool CaptureNeedsAttention { get; set; }
+        public bool HadReadError { get; set; }
 
         public QueryLogStats Stats { get; set; } = QueryLogStats.Empty;
+        public IReadOnlyList<DomainQueryCount> TopDomains { get; set; } = Array.Empty<DomainQueryCount>();
 
-        private IReadOnlyList<QueryRowViewModel> _recent = Array.Empty<QueryRowViewModel>();
+        private QueryRowViewModel[] _recent = Array.Empty<QueryRowViewModel>();
 
         public void SetRecent(params QueryRowViewModel[] rows) => _recent = rows;
 
         public IReadOnlyList<QueryRowViewModel> RecentRows(int max) =>
-            _recent.Count <= max ? _recent : _recent.Take(max).ToList();
+            _recent.Length <= max ? _recent : _recent.Take(max).ToList();
 
         public event EventHandler? Changed;
 
@@ -97,23 +86,123 @@ public class DashboardViewModelTests
 
     private static DashboardViewModel MakeSut(
         FakeHelperClient helper, FakeStateReader stateReader, FakeResolverReader resolverReader, SynchronousDispatcher dispatcher,
-        FakeListReader? listReader = null, FakeQueryLogSession? querySession = null, Func<DateTimeOffset>? clock = null,
+        FakeQueryLogSession? querySession = null, Func<DateTimeOffset>? clock = null,
         IUiStateStore? uiStateStore = null) =>
-        new(helper, stateReader, resolverReader, listReader ?? new FakeListReader(), dispatcher, querySession ?? new FakeQueryLogSession(),
+        new(helper, stateReader, resolverReader, dispatcher, querySession ?? new FakeQueryLogSession(),
             uiStateStore ?? new FakeUiStateStore(), pollInterval: null, clock: clock);
 
     // ---- Phase 5i: Dashboard live query KPIs + Live Activity (read from the shared per-session session) ----
 
     [Fact]
-    public void query_kpis_off_by_default_show_the_prompt_and_no_recent_queries()
+    public void query_kpis_off_by_default_have_no_values_or_recent_queries()
     {
         var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
             new SynchronousDispatcher(), querySession: new FakeQueryLogSession());
 
         Assert.False(vm.LoggingActive);
-        Assert.Contains("query logging", vm.QueriesValue, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("query logging", vm.AnsweredLocallyValue, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(vm.QueriesValue);
+        Assert.Empty(vm.BlockedValue);
+        Assert.Empty(vm.AvgLatencyValue);
+        Assert.Empty(vm.AnsweredLocallyValue);
         Assert.Empty(vm.RecentQueries);
+        Assert.Empty(vm.TopDomains);
+    }
+
+    [Fact]
+    public void dashboard_publishes_full_capture_domain_counts_and_drops_them_when_capture_stops()
+    {
+        var session = new FakeQueryLogSession { LoggingActive = true };
+        using var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
+            new SynchronousDispatcher(), querySession: session);
+        var notifications = new List<string?>();
+        vm.PropertyChanged += (_, e) => notifications.Add(e.PropertyName);
+
+        session.TopDomains = [new("api.example.org", 701), new("cdn.example.org", 12)];
+        session.SetRecent(Row("other.example"));
+        session.RaiseChanged();
+
+        Assert.Contains(nameof(vm.TopDomains), notifications);
+        Assert.Equal(session.TopDomains, vm.TopDomains);
+        Assert.Equal("other.example", Assert.Single(vm.RecentQueries).Name);
+
+        notifications.Clear();
+        session.LoggingActive = false;
+        session.RaiseChanged();
+        Assert.Contains(nameof(vm.TopDomains), notifications);
+        Assert.Empty(vm.TopDomains);
+        Assert.Empty(vm.RecentQueries);
+
+        session.TopDomains = [new("fresh.example", 1)];
+        session.LoggingActive = true;
+        session.RaiseChanged();
+        Assert.Equal(new DomainQueryCount("fresh.example", 1), Assert.Single(vm.TopDomains));
+    }
+
+    [Fact]
+    public void query_capture_error_qualifies_active_counts_without_hiding_them()
+    {
+        var session = new FakeQueryLogSession
+        {
+            LoggingActive = true,
+            Stats = new QueryLogStats(585, 0, 0, 0, 585, 1),
+            TopDomains = [new("example.com", 505), new("example.org", 80)],
+        };
+        using var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
+            new SynchronousDispatcher(), querySession: session);
+        var changes = new List<string?>();
+        vm.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
+
+        session.HadReadError = true;
+        session.RaiseChanged();
+
+        Assert.Contains(nameof(vm.QueryCountsMayBeIncomplete), changes);
+        Assert.True(vm.QueryCountsMayBeIncomplete);
+        Assert.True(vm.LoggingActive);
+        Assert.Equal("585", vm.QueriesValue);
+        Assert.Equal(session.TopDomains, vm.TopDomains);
+
+        changes.Clear();
+        session.LoggingActive = false;
+        session.RaiseChanged();
+
+        Assert.Contains(nameof(vm.QueryCountsMayBeIncomplete), changes);
+        Assert.False(vm.QueryCountsMayBeIncomplete);
+        Assert.Empty(vm.TopDomains);
+    }
+
+    [Fact]
+    public void query_cleanup_uncertainty_hides_history_and_notifies_when_cleanup_is_confirmed()
+    {
+        var session = new FakeQueryLogSession
+        {
+            LoggingActive = true,
+            Stats = new QueryLogStats(3, 0, 0, 0, 3, 1),
+            TopDomains = [new("private.example", 3)],
+        };
+        session.SetRecent(Row("private.example"));
+        using var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
+            new SynchronousDispatcher(), querySession: session);
+        var changes = new List<string?>();
+        vm.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
+
+        session.CaptureNeedsAttention = true;
+        session.RaiseChanged();
+
+        Assert.False(vm.LoggingActive);
+        Assert.Empty(vm.TopDomains);
+        Assert.Empty(vm.RecentQueries);
+        Assert.Empty(vm.QueriesValue);
+        Assert.True(vm.CaptureNeedsAttention);
+        Assert.Contains(nameof(vm.CaptureNeedsAttention), changes);
+
+        changes.Clear();
+        session.LoggingActive = false;
+        session.CaptureNeedsAttention = false;
+        session.RaiseChanged();
+        Assert.False(vm.LoggingActive);
+        Assert.False(vm.CaptureNeedsAttention);
+        Assert.Empty(vm.TopDomains);
+        Assert.Contains(nameof(vm.CaptureNeedsAttention), changes);
     }
 
     [Fact]
@@ -154,13 +243,88 @@ public class DashboardViewModelTests
         Assert.True(vm.LoggingActive);
         Assert.NotEmpty(vm.RecentQueries);
 
-        // Turn logging off → the Dashboard reverts to the off-prompt and drops all query-derived data.
+        // Switching off removes all query-derived values, including the previous session's totals.
         session.LoggingActive = false;
         session.RaiseChanged();
 
         Assert.False(vm.LoggingActive);
         Assert.Empty(vm.RecentQueries);
-        Assert.Contains("query logging", vm.QueriesValue, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(vm.QueriesValue);
+        Assert.Empty(vm.BlockedValue);
+        Assert.Empty(vm.AvgLatencyValue);
+        Assert.Empty(vm.AnsweredLocallyValue);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task cancelled_refresh_keeps_the_last_verified_badge(bool duringDiagnostics)
+    {
+        var helper = new FakeHelperClient();
+        using var vm = MakeSut(helper, new FakeStateReader { Intent = new(true, true, true) },
+            new FakeResolverReader(), new SynchronousDispatcher());
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.Equal(ProtectionStatusView.ProtectedVerified, vm.Status);
+        using var cancel = new CancellationTokenSource();
+        if (duringDiagnostics)
+            helper.RunDiagnosticsHandler = _ => { cancel.Cancel(); return Task.FromResult<Result<DiagnosticsSnapshot>?>(null); };
+        else
+            helper.GetStatusHandler = _ => { cancel.Cancel(); return Task.FromResult<Result<StatusResponse>?>(null); };
+
+        await vm.RefreshAsync(cancel.Token);
+
+        Assert.Equal(ProtectionStatusView.ProtectedVerified, vm.Status);
+        Assert.True(vm.BrowserDohStateKnown);
+    }
+
+    [Fact]
+    public async Task leaving_dashboard_discards_a_refresh_waiting_for_the_dispatcher()
+    {
+        var queue = new Queue<Action>();
+        var helper = new FakeHelperClient();
+        using var vm = new DashboardViewModel(helper, new FakeStateReader { Intent = new(true, true, true) },
+            new FakeResolverReader(), new QueuedDispatcher(queue), new FakeQueryLogSession(), new FakeUiStateStore());
+        await vm.RefreshAsync(CancellationToken.None);
+        while (queue.TryDequeue(out var update)) update();
+        Assert.Equal(ProtectionStatusView.ProtectedVerified, vm.Status);
+
+        using var cancel = new CancellationTokenSource();
+        helper.GetStatusHandler = _ => Task.FromResult<Result<StatusResponse>?>(null);
+        await vm.RefreshAsync(cancel.Token);
+        cancel.Cancel();
+        while (queue.TryDequeue(out var update)) update();
+        Assert.Equal(ProtectionStatusView.ProtectedVerified, vm.Status);
+    }
+
+    private sealed class QueuedDispatcher(Queue<Action> queue) : IUiDispatcher
+    {
+        public void Post(Action action) => queue.Enqueue(action);
+    }
+
+    [Fact]
+    public async Task adapter_readings_show_only_observed_names_and_clear_when_diagnostics_are_unavailable()
+    {
+        var snapshot = FakeHelperClient.MakeSnapshot() with
+        {
+            AdapterDns = new AdapterDnsCheck(HealthState.Fail, false,
+            [
+                new AdapterDnsEntry("Lab LAN", "", "Up", ["127.0.0.1"], true),
+                new AdapterDnsEntry("Office VPN", "", "Up", ["192.0.2.1"], false)
+            ]),
+        };
+        var helper = new FakeHelperClient
+        {
+            RunDiagnosticsHandler = _ => Task.FromResult<Result<DiagnosticsSnapshot>?>(Result<DiagnosticsSnapshot>.Ok(snapshot)),
+        };
+        using var vm = MakeSut(helper, new FakeStateReader { Intent = new(true, true, true) },
+            new FakeResolverReader(), new SynchronousDispatcher());
+
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.Equal("Lab LAN — local proxy" + Environment.NewLine + "Office VPN — check DNS settings", vm.AdapterDnsSummary);
+
+        helper.RunDiagnosticsHandler = _ => Task.FromResult<Result<DiagnosticsSnapshot>?>(null);
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.Equal("No current adapter reading.", vm.AdapterDnsSummary);
     }
 
     [Fact]
@@ -197,6 +361,11 @@ public class DashboardViewModelTests
 
         Assert.True(vm.BrowserDohEnabled);
         Assert.True(vm.BrowserDohStateKnown);
+        Assert.Equal("Browser DoH: blocked", vm.BrowserDohLabel);
+
+        stateReader.Intent = new ProtectionIntent(false, false, false);
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.Equal("Browser DoH: unknown", vm.BrowserDohLabel);
     }
 
     [Fact]
@@ -213,11 +382,13 @@ public class DashboardViewModelTests
         await vm.RefreshAsync(CancellationToken.None);
         Assert.False(vm.BrowserDohEnabled);
         Assert.True(vm.BrowserDohStateKnown);
+        Assert.Equal("Browser DoH: allowed", vm.BrowserDohLabel);
 
         // Unprotected: diagnostics does not run → the state is honestly UNKNOWN, never a stale assert.
         stateReader.Intent = new ProtectionIntent(false, false, false);
         await vm.RefreshAsync(CancellationToken.None);
         Assert.False(vm.BrowserDohStateKnown);
+        Assert.Equal("Browser DoH: unknown", vm.BrowserDohLabel);
     }
 
     [Fact]
@@ -283,6 +454,75 @@ public class DashboardViewModelTests
 
         Assert.Equal(1, helper.DisableCalls);
         Assert.Empty(helper.EnableCalls);
+    }
+
+    [Fact]
+    public async Task disable_conflict_shows_preserved_dns_and_recovery_while_status_reflects_off()
+    {
+        var state = new FakeStateReader();
+        var helper = new FakeHelperClient
+        {
+            EnableHandler = (_, _) =>
+            {
+                state.Intent = new ProtectionIntent(true, false, true);
+                return Task.FromResult<Result<ProtectionResponse>?>(Result<ProtectionResponse>.Ok(
+                    new ProtectionResponse(true, false, true, true, null)));
+            },
+            DisableHandler = _ =>
+            {
+                state.Intent = new ProtectionIntent(false, false, false);
+                return Task.FromResult<Result<ProtectionResponse>?>(Result<ProtectionResponse>.Fail(
+                    IpcErrorCode.Conflict, "DNS changed since protection was applied; the current setting was preserved."));
+            },
+        };
+        var vm = MakeSut(helper, state, new FakeResolverReader(), new SynchronousDispatcher());
+
+        await vm.ToggleProtectionCommand.ExecuteAsync(null);
+        Assert.True(vm.RebootRecommended);
+
+        await vm.ToggleProtectionCommand.ExecuteAsync(null);
+        await vm.RefreshAsync(CancellationToken.None);
+
+        Assert.Equal(ProtectionStatusView.Unprotected, vm.Status);
+        Assert.False(vm.RebootRecommended);
+        Assert.Contains("the current setting was preserved", vm.Advisory);
+        Assert.Contains("DNS settings in Windows", vm.Advisory);
+        await vm.ToggleProtectionCommand.ExecuteAsync(null);
+        Assert.Null(vm.Advisory);
+        Assert.True(vm.RebootRecommended);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task enable_failure_without_details_gives_an_action_even_after_a_lost_reply(bool loseFirstReply)
+    {
+        var helper = new FakeHelperClient();
+        helper.EnableHandler = (_, _) => Task.FromResult<Result<ProtectionResponse>?>(
+            loseFirstReply && helper.EnableCalls.Count == 1 ? null : Result<ProtectionResponse>.Fail(IpcErrorCode.OperationFailed, " "));
+        var vm = MakeSut(helper, new FakeStateReader(), new FakeResolverReader(), new SynchronousDispatcher());
+
+        await vm.ToggleProtectionCommand.ExecuteAsync(null);
+
+        Assert.Equal(ProtectionStatusView.Unprotected, vm.Status);
+        Assert.Contains("turning protection on", vm.Advisory);
+        Assert.Contains("Logs & Diagnostics", vm.Advisory);
+        Assert.Equal(loseFirstReply ? 2 : 1, helper.EnableCalls.Count);
+    }
+
+    [Fact]
+    public async Task successful_retry_replaces_previous_warning_with_the_new_reply()
+    {
+        var helper = new FakeHelperClient();
+        helper.EnableHandler = (_, _) => Task.FromResult<Result<ProtectionResponse>?>(helper.EnableCalls.Count == 1
+            ? null : Result<ProtectionResponse>.Ok(new ProtectionResponse(true, true, true, false, null)));
+        var vm = MakeSut(helper, new FakeStateReader(), new FakeResolverReader(), new SynchronousDispatcher());
+        vm.Advisory = "Previous warning";
+
+        await vm.ToggleProtectionCommand.ExecuteAsync(null);
+
+        Assert.Equal(2, helper.EnableCalls.Count);
+        Assert.Null(vm.Advisory);
     }
 
     [Fact]
@@ -588,6 +828,22 @@ public class DashboardViewModelTests
     }
 
     [Fact]
+    public async Task observing_protection_off_clears_prior_reboot_recommendation_even_without_a_helper_reply()
+    {
+        var helper = new FakeHelperClient
+        {
+            GetStatusHandler = _ => Task.FromResult<Result<StatusResponse>?>(null),
+        };
+        var vm = MakeSut(helper, new FakeStateReader(), new FakeResolverReader(), new SynchronousDispatcher());
+        vm.RebootRecommended = true;
+
+        await vm.RefreshAsync(CancellationToken.None);
+
+        Assert.Equal(ProtectionStatusView.HelperUnavailable, vm.Status);
+        Assert.False(vm.RebootRecommended);
+    }
+
+    [Fact]
     public async Task helper_unavailable_when_calls_return_null()
     {
         var helper = new FakeHelperClient();
@@ -640,7 +896,7 @@ public class DashboardViewModelTests
         // of ~10 tick intervals, and the follow-up StartPolling/WaitUntilAsync phase proves the
         // loop does tick (guarding against a false pass from a never-ticking loop).
         var tickInterval = TimeSpan.FromMilliseconds(10);
-        var vm = new DashboardViewModel(helper, stateReader, new FakeResolverReader(), new FakeListReader(), new SynchronousDispatcher(), new FakeQueryLogSession(), new FakeUiStateStore(), tickInterval);
+        var vm = new DashboardViewModel(helper, stateReader, new FakeResolverReader(), new SynchronousDispatcher(), new FakeQueryLogSession(), new FakeUiStateStore(), tickInterval);
 
         var toggleTask = vm.ToggleProtectionCommand.ExecuteAsync(null);
 
@@ -823,30 +1079,24 @@ public class DashboardViewModelTests
         new(protocol, props, ip, port, null, protocol == StampProtocol.DnsCrypt ? "2.dnscrypt-cert.test" : null,
             Array.Empty<byte[]>(), hostname, hostname is null ? null : "/dns-query", Array.Empty<string>(), false);
 
-    private static ResolverListSnapshot ListSnapshot(params ResolverListEntry[] entries) =>
-        new("public-resolvers", "", ResolverListState.Fresh, null,
-            new ResolverListParseResult(entries, Array.Empty<string>(), null, false, false));
-
     private static ResolverListEntry ListEntry(string name, string description, params ServerStamp[] stamps) =>
         new(name, name, description, Array.Empty<string>(), stamps,
             Array.Empty<StampParseError>(), true, Array.Empty<string>());
 
     [Fact]
-    public void active_resolver_details_populate_from_the_cached_list_on_name_change()
+    public async Task configured_resolver_details_come_from_the_selected_catalog_entry()
     {
-        var listReader = new FakeListReader
+        var resolverReader = new FakeResolverReader
         {
-            Snapshots = new[]
-            {
-                ListSnapshot(ListEntry("a-and-a", "Cloudflare DNS (anycast)",
-                    Stamp(StampProtocol.DoH, 0b111, "1.1.1.1", 443, "cloudflare-dns.com"))),
-            },
+            Entry = ListEntry("a-and-a", "Cloudflare DNS (anycast)",
+                Stamp(StampProtocol.DoH, 0b111, "1.1.1.1", 443, "cloudflare-dns.com")),
         };
-        var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
-            new SynchronousDispatcher(), listReader);
+        using var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), resolverReader,
+            new SynchronousDispatcher());
 
-        vm.ActiveResolverName = "a-and-a";
+        await vm.RefreshAsync(CancellationToken.None);
 
+        Assert.Equal("a-and-a", vm.ActiveResolverName);
         Assert.Equal("DoH", vm.ActiveResolverProtocol);
         Assert.Equal("1.1.1.1:443", vm.ActiveResolverAddress);
         Assert.Equal("Anycast", vm.ActiveResolverLocation);
@@ -854,78 +1104,70 @@ public class DashboardViewModelTests
     }
 
     [Fact]
-    public void active_resolver_details_clear_for_unknown_and_null_names()
+    public async Task configured_resolver_details_clear_when_there_is_no_single_eligible_entry()
     {
-        var listReader = new FakeListReader
+        var resolverReader = new FakeResolverReader
         {
-            Snapshots = new[]
-            {
-                ListSnapshot(ListEntry("known", "Germany",
-                    Stamp(StampProtocol.DnsCrypt, 0b010, "9.9.9.9", 8443, null))),
-            },
+            Entry = ListEntry("known", "Germany", Stamp(StampProtocol.DnsCrypt, 0b010, "9.9.9.9", 8443, null)),
         };
-        var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
-            new SynchronousDispatcher(), listReader);
+        using var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), resolverReader,
+            new SynchronousDispatcher());
 
-        vm.ActiveResolverName = "known";
+        await vm.RefreshAsync(CancellationToken.None);
         Assert.Equal("DNSCrypt", vm.ActiveResolverProtocol);
         Assert.Equal(new[] { "No log" }, vm.ActiveResolverProperties);
 
-        vm.ActiveResolverName = "missing-from-lists";
+        resolverReader.Entry = null;
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.Null(vm.ActiveResolverName);
         Assert.Null(vm.ActiveResolverProtocol);
         Assert.Null(vm.ActiveResolverAddress);
         Assert.Null(vm.ActiveResolverLocation);
         Assert.Empty(vm.ActiveResolverProperties);
-
-        vm.ActiveResolverName = null;
-        Assert.Null(vm.ActiveResolverProtocol);
-        Assert.Empty(vm.ActiveResolverProperties);
     }
 
     [Fact]
-    public void active_resolver_lookup_skips_relays_and_runs_only_on_a_name_CHANGE()
+    public async Task configured_resolver_hides_ambiguous_details_and_uses_same_name_catalog_updates()
     {
-        var listReader = new FakeListReader
+        var resolverReader = new FakeResolverReader
         {
-            Snapshots = new[]
-            {
-                // A relay entry with the SAME name must never satisfy the lookup.
-                ListSnapshot(
-                    ListEntry("anon-x", "a relay", Stamp(StampProtocol.DnsCryptRelay, 0, "5.5.5.5", 443, null)),
-                    ListEntry("resolver-x", "United States", Stamp(StampProtocol.DoH, 0b001, "2620:fe::fe", 443, "dns.test"))),
-            },
+            Entry = ListEntry("resolver-x", "United States",
+                Stamp(StampProtocol.DoH, 0b011, "2620:fe::fe", 443, "dns.test"),
+                Stamp(StampProtocol.DoH, 0b001, "2620:fe::9", 443, "dns.test")),
         };
-        var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
-            new SynchronousDispatcher(), listReader);
+        using var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), resolverReader,
+            new SynchronousDispatcher());
 
-        vm.ActiveResolverName = "anon-x";
-        Assert.Null(vm.ActiveResolverProtocol); // relay skipped -> honestly unknown
-
-        vm.ActiveResolverName = "resolver-x";
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.Equal("resolver-x", vm.ActiveResolverName);
         Assert.Equal("DoH", vm.ActiveResolverProtocol);
-        Assert.Equal("[2620:fe::fe]:443", vm.ActiveResolverAddress); // IPv6 re-bracketed
+        Assert.Null(vm.ActiveResolverAddress); // The catalog has more than one address.
         Assert.Equal("United States", vm.ActiveResolverLocation);
+        Assert.Equal(new[] { "DNSSEC" }, vm.ActiveResolverProperties);
 
-        var callsAfterTwoChanges = listReader.ReadAllCalls;
-        vm.ActiveResolverName = "resolver-x"; // SAME value: generated setter skips -> no disk read
-        Assert.Equal(callsAfterTwoChanges, listReader.ReadAllCalls);
+        resolverReader.Entry = ListEntry("resolver-x", "Amsterdam",
+            Stamp(StampProtocol.DoH, 0b011, "2620:fe::9", 443, "dns.test"));
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.Equal("resolver-x", vm.ActiveResolverName);
+        Assert.Equal("[2620:fe::9]:443", vm.ActiveResolverAddress);
+        Assert.Equal(new[] { "DNSSEC", "No log" }, vm.ActiveResolverProperties);
     }
 
     // ---- 5h hero copy (headline/subtitle honesty) ----
 
     [Fact]
-    public void hero_headline_and_subtitle_follow_status_and_resolver()
+    public void hero_reports_the_local_self_check_independent_of_the_configured_resolver()
     {
         var vm = MakeSut(new FakeHelperClient(), new FakeStateReader(), new FakeResolverReader(),
             new SynchronousDispatcher());
 
         Assert.Equal("Not protected", vm.HeroHeadline);
-        Assert.Contains("normal Windows DNS", vm.HeroSubtitle, StringComparison.Ordinal);
+        Assert.Equal("Turn on protection to route this device's DNS through the encrypted proxy.", vm.HeroSubtitle);
 
         vm.Status = ProtectionStatusView.ProtectedVerified;
         vm.ActiveResolverName = "a-and-a";
         Assert.Equal("You're protected", vm.HeroHeadline);
-        Assert.Contains("via a-and-a", vm.HeroSubtitle, StringComparison.Ordinal);
+        Assert.Equal("Windows DNS points to the local proxy, and the proxy responded.", vm.HeroSubtitle);
 
         vm.Status = ProtectionStatusView.HelperUnavailable;
         Assert.Equal("Helper unavailable", vm.HeroHeadline);

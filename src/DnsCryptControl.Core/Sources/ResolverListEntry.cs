@@ -14,7 +14,7 @@ namespace DnsCryptControl.Core.Sources;
 /// <param name="StampStrings">The raw <c>sdns://</c> candidate strings from the entry.</param>
 /// <param name="Stamps">Successfully parsed stamps (may be empty when all candidates were invalid).</param>
 /// <param name="StampErrors">Per-candidate parse errors (aligned with the failed subset of <paramref name="StampStrings"/>).</param>
-/// <param name="IsSelectable">True when the name passes the IC-7 allowlist AND at least one stamp parsed — only then may it be written into config.</param>
+/// <param name="IsSelectable">True when the proxy can reach this block, the name passes the IC-7 allowlist and at least one stamp parsed.</param>
 /// <param name="Anomalies">Human-readable notes (mixed protocol, duplicate name, bidi/zero-width text stripped, …).</param>
 public sealed record ResolverListEntry(
     string Name,
@@ -26,7 +26,10 @@ public sealed record ResolverListEntry(
     bool IsSelectable,
     IReadOnlyList<string> Anomalies)
 {
-    /// <summary>True when at least one stamp parsed (the entry is usable by the proxy).</summary>
+    /// <summary>The proxy stopped reading this source before reaching this display-only entry.</summary>
+    public bool AfterSourceError { get; init; }
+
+    /// <summary>True when at least one stamp parsed, including on display-only entries after a source error.</summary>
     public bool HasUsableStamp => Stamps.Count > 0;
 
     /// <summary>True when every parsed stamp is a relay protocol (0x81/0x85) — classified by stamp proto (IC-13).</summary>

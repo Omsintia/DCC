@@ -1,6 +1,6 @@
 # DnsCryptControl — Setup Guide
 
-**Three ways to set up your DNS — every click shown.**
+**Dashboard presets and manual setup, with every step shown.**
 
 Each setup below is fully encrypted and works behind the kill switch. They differ
 only in *how much the resolver learns about you*. Start with the two‑minute first
@@ -11,9 +11,9 @@ the **amber ring** marks exactly where to click.
 > Read the **[online setup guide](https://omsintia.github.io/DCC/)**. This markdown
 > version has the same content and renders right here on GitHub.
 
-> **None of these are "plain DNS."** DnsCryptControl only ever speaks encrypted
-> DNS — and with the kill switch on, plaintext DNS from anything else on your PC is
-> blocked too.
+> Each setup uses an encrypted upstream. While armed, the kill switch blocks
+> direct DNS on UDP and TCP port 53 and TCP port 853. Browser DoH policies
+> cover the built-in encrypted DNS features of Chrome, Edge and Firefox.
 
 ---
 
@@ -23,36 +23,40 @@ The most important part, so it's up top.
 
 | ✓ It protects your DNS lookups | ✗ It does not hide your traffic |
 |---|---|
-| Your ISP, network, or public Wi‑Fi can no longer **see or log which domains you look up**. | Your ISP still sees the **IP addresses** you connect to (and can often infer the site from that). |
-| DNS‑based **tracking and profiling** is cut off. | Downloads, streams, game sessions and uploads are **not anonymized** by encrypting DNS. |
-| DNS‑level **censorship and hijacking** (redirecting you at the resolver) stops working. | **Torrent traffic is not hidden** — your IP is still visible to peers and trackers. |
-| You can **block ads and trackers** at the DNS level, for every app at once. | |
+| Encryption hides the contents of DNS lookups sent through the proxy from observers on the local network. | Your ISP can still see the **IP addresses** you connect to and may infer the site from those addresses. |
+| Encryption helps prevent tracking based on reading DNS traffic on your network. | Downloads, streams, game sessions, and uploads still carry their usual network identifiers. |
+| Encryption helps prevent your network from tampering with DNS answers in transit. | Torrent peers and trackers can still see your IP address. |
+| You can **block ads and trackers** at the DNS level for apps that use the protected DNS path. | |
 
 > **Need your traffic private, not just your DNS?** That takes a VPN or Tor.
 > Encrypted DNS and a VPN solve *different* problems and work well **together**: the
-> VPN hides your traffic, and DnsCryptControl makes sure your DNS doesn't quietly
-> leak *outside* the tunnel. Think of this app as one solid layer, not the whole stack.
+> VPN encrypts traffic routed through its tunnel, and DnsCryptControl protects
+> lookups routed through its DNS proxy.
 
 ---
 
 ## First run — two minutes after installing
 
-*This alone gets you fully encrypted DNS (Setup 1).*
+[Install the Windows x64 MSI](../README.md#installing), then enable direct
+encrypted Windows DNS (Setup 1).
 
 **Open DnsCryptControl from the Start menu** — it opens on the Dashboard. (If no
 window appears, it started minimised to the system tray: click the shield icon near
 the clock, bottom‑right.) The **kill switch is on by default** (recommended — it's
 fail‑closed), so first run is just two clicks:
 
-1. **Turn the main switch On.** This sends your DNS through the encrypted proxy — and
-   because the kill switch is already on, nothing can quietly fall back to unprotected
-   DNS if the proxy ever stops. The badge turns green *"You're protected"* only after a
-   live leak check actually passes — you may briefly see *Verifying…* first. The
+1. **Turn the main switch On.** This sends Windows DNS through the encrypted proxy.
+   With the kill switch armed, direct DNS on the standard ports is blocked if the
+   proxy stops. The green *"You're protected"* badge confirms that Windows DNS
+   points to the local proxy and the proxy answers a local self-check.
+   You may briefly see *Verifying…* first. The
    **first time**, Windows recommends a **one‑time reboot** to finish a related leak fix
    (Smart Multi‑Homed Name Resolution) — that reboot comes from enabling protection, and
    your encrypted DNS is already active before you reboot.
-2. **Set Browser DoH** (DNS‑over‑HTTPS — the browser's own built‑in encrypted DNS) to
-   **blocked**, so Chrome, Edge and Firefox can't quietly bypass the app with it.
+2. **Set Browser DoH to blocked.** This applies policies that disable built-in
+   DNS-over-HTTPS in Chrome, Edge and Firefox. Check your browser's actual route
+   after setup, especially with a VPN or browser proxy.
+   [Browser verification steps](#verify-dns-in-your-browser)
 
 ![The Dashboard with the main switch (1) and Browser DoH (2) highlighted; the kill switch in the middle is on by default](images/guide/firstrun-dashboard.jpg)
 
@@ -60,7 +64,41 @@ fail‑closed), so first run is just two clicks:
 
 ---
 
-## Pick your setup
+## Apply a preset from the Dashboard
+
+Open **Easy Crypt**, then click a preset to save and apply it. The main switch
+controls Windows DNS protection. If you apply a preset while protection is off,
+the Dashboard shows that the settings are saved and protection is off.
+
+| Preset | Configuration |
+|---|---|
+| **Encrypted DNS** | Connects directly to Quad9 over DNS-over-HTTPS. |
+| **Anonymized DNSCrypt** | Pins a tested Quad9 endpoint and a relay run by a separate operator. Uses TCP when the route needs it. |
+| **Oblivious DoH** | Sends DNS questions to the ODoH target through a relay. A separate direct DNSCrypt resolver helps start ODoH and can also handle normal lookups. During setup, the proxy requests the target's public keys over HTTPS directly from the target. |
+| **Anonymized DNS + Post-Quantum** | Tests a small set of resolver and relay pairs and uses X-Wing post-quantum key exchange by default. |
+
+If the combined preset loses all usable X-Wing routes, DNS through the proxy
+pauses and the Dashboard and tray show a warning. To allow continued resolution
+through a verified relay, select **Allow standard DNSCrypt through a relay if
+post-quantum DNS is unavailable** and click **Anonymized DNS + Post-Quantum**
+again. The proxy returns to X-Wing automatically when a verified route recovers.
+The choice survives restarts while the preset is active. After applying another
+preset, the next combined setup starts with the fallback option off.
+
+Applying a relayed preset can send test DNS queries. Opening the menu performs
+no lookups. If no qualifying route works during setup, the app keeps the previous
+configuration. Use **Cancel check** or close the menu to keep your current
+settings while the check is running. Once applying starts, the app finishes the save.
+
+To leave the managed post-quantum profile, open **Switch to manual relay settings**
+in Easy Crypt and choose **Apply manual relay settings**. The app tests Quad9
+through a relay and uses that configuration for manual editing. This permits
+standard DNSCrypt through the relay. The main protection switch keeps its current setting.
+
+Use the [browser verification steps](#verify-dns-in-your-browser) to check your
+browser's DNS path separately.
+
+## Pick a manual setup
 
 More privacy = a little more setup. All three are shown step by step below.
 
@@ -125,7 +163,11 @@ just telling you there's no fallback server.
 
 ![The Save and apply button highlighted at the top right, with the single-server notice visible](images/guide/s2-03-save-apply.jpg)
 
-*Every change in the app is staged first and only takes effect at **Save & apply** — and it's rolled back automatically if the proxy rejects it.*
+Manual resolver edits take effect when you choose **Save & apply**. If the
+app reports an unconfirmed save, open **Configuration → Save recovery**
+and select **Check result** before retrying. Enter the operation ID shown
+with the error if one is available. If recovery offers a restore, confirm
+and select **Restore previous configuration**.
 
 **4. Anonymized DNS tab → the "Add a route" bar at the bottom:** pick your server **(1)**,
 pick a relay **(2)**, and click **Add route (3)**. Then **Save & apply** once more. For
@@ -148,14 +190,17 @@ your pool now has a route. Use **Edit** / **Remove** on the row to change it lat
 
 ![The Anonymized DNS tab showing the green coverage bar and the saved route row](images/guide/s2-05-coverage.jpg)
 
-*"Anonymizing 1 route(s)" — DNS to that server is now relayed in both directions.*
+*"Anonymizing 1 route(s)" shows the configured relay assignment for that server.*
 
-**6. Back on the Dashboard**, the active resolver now shows the DNSCrypt server —
-verified by a live leak check, reached only through the relay.
+**6. Back on the Dashboard**, **Configured resolver** shows the DNSCrypt server
+when the saved settings and local lists identify it as the sole eligible resolver.
+The **Listed address** row appears when the catalog identifies one endpoint.
+To observe which route a lookup used, check the resolver and relay in **Query Monitor**
+while opt-in capture is on.
 
-![Dashboard showing You're protected with the DNSCrypt resolver active](images/guide/s2-06-dashboard.jpg)
+![Dashboard for the Anonymized DNSCrypt setup](images/guide/s2-06-dashboard.jpg)
 
-*The Dashboard's Active resolver card shows a **Protocol** row (a **DNSCrypt** badge) and a separate **Address** row (the endpoint, e.g. **9.9.9.9:8443**) — and the relay now sits between you and it.*
+*This screenshot uses an earlier Dashboard layout. The current card is labeled **Configured resolver**.*
 
 ---
 
@@ -190,9 +235,8 @@ in two extra lists that aren't configured out of the box.
 *The empty state explains why the list is empty instead of leaving you guessing.*
 
 **3. Confirm with "Add lists".** The dialog shows the two official DNSCrypt‑project URLs.
-The app itself makes **no network connection** — it places its own bundled,
-signature‑verified copies, and the dnscrypt‑proxy service keeps them updated from the
-official source.
+This step places bundled, signature‑verified copies on your machine. The
+dnscrypt‑proxy service keeps those lists updated from the official source.
 
 ![The confirmation dialog listing the two official ODoH list URLs with the Add lists button highlighted](images/guide/s3-03-confirm-lists.jpg)
 
@@ -225,13 +269,14 @@ anchor resolving directly, by design.
 
 *The app tells you honestly which servers are routed and which resolve directly.*
 
-**7. Dashboard: protected.** The proxy's own log confirms the ODoH target came up
-(`OK (ODoH)` in Logs & Diagnostics), verified by the same live leak check as every other
-setup.
+**7. Check the ODoH target.** With proxy log capture enabled, an `OK (ODoH)`
+startup entry in **Logs & Diagnostics** confirms that the target initialized.
+The Dashboard may show **No single resolver identified from configuration**
+when the pool contains both the ODoH target and the direct DNSCrypt anchor.
 
 ![Dashboard showing You're protected after the ODoH setup](images/guide/s3-07-dashboard.jpg)
 
-*Verified by the same live leak check as every other setup.*
+*This screenshot uses an earlier Dashboard layout. Check Query Monitor for which route handled a captured lookup.*
 
 > **Honest note on privacy.** Day to day the proxy load‑balances across your pool, and it
 > tends to favour the faster *direct* anchor over the slower relayed ODoH path — so a share
@@ -292,8 +337,8 @@ The handful of settings actually worth touching — everything else already ship
 | Setting | Recommendation | Why |
 |---|---|---|
 | `require_nolog` | On (default) | Only use resolvers that declare they keep no logs. |
-| Browser DoH | Blocked | Stops Chrome, Edge and Firefox using their own DNS‑over‑HTTPS to bypass the app. |
-| Kill switch | On | No silent fallback to unprotected DNS if the proxy ever stops. |
+| Browser DoH | Blocked | Applies policies to disable built-in DNS-over-HTTPS in Chrome, Edge and Firefox. |
+| Kill switch | On | Blocks direct DNS on UDP and TCP port 53 and TCP port 853 while armed. |
 | Anonymized DNS | On + a route | Your query travels through a relay, so no single party sees both who you are and what you asked (Setup 2). |
 | ODoH | Optional | The DoH‑era version of the same split, carried on ordinary HTTPS (Setup 3). |
 
@@ -314,10 +359,10 @@ The handful of settings actually worth touching — everything else already ship
 | `block_undelegated` | On (default) | Names that can't exist publicly (e.g. `.local`) never leak out. Safe. |
 | `block_unqualified` | On (default) | Bare device names (e.g. `printer`) stop leaking to the internet. Safe. |
 
-> **For torrenting / streaming / gaming:** encrypted DNS helps (your ISP can't log the
-> trackers, mirrors and CDNs you resolve), but your **traffic itself isn't hidden** — run a
-> **VPN alongside** this app, and keep the kill switch on so a mid‑download hiccup can't
-> silently drop you back onto your ISP's DNS.
+> **For torrenting / streaming / gaming:** encrypted DNS protects the contents
+> of DNS lookups sent through the proxy. Use a **VPN alongside** this app to
+> encrypt the traffic routed through the VPN. Keep the kill switch armed to
+> block direct DNS on the standard ports if the proxy stops.
 
 ---
 
@@ -331,17 +376,35 @@ specific reason.
 
 **How to confirm it's working**
 
-- **Dashboard** shows the green **"You're protected"** headline — which appears only after a live leak check passes, not just because the switch is on.
-- **Query Monitor** (opt‑in — it's your browsing history) shows your lookups live: PASS, REJECT, CLOAK, SYNTH.
-- **Kill‑switch test:** with it armed, a plaintext query to a public server (e.g. `8.8.8.8`) is blocked, while normal browsing keeps working through the proxy.
+- **Dashboard** confirms that Windows DNS points to the local proxy and the proxy
+  answered a local self-check. **Configured resolver** shows one eligible name
+  when it can identify one from the saved settings and local lists.
+- **Query Monitor** shows live lookups while opt‑in capture is on. Use **Stop & clear** to end capture and clear app-owned query history and log files. Check for any cleanup warning before closing.
+- **Kill-switch test.** With the switch armed, a direct DNS request to a public
+  server on port 53 should fail. Check normal browsing separately.
+
+### Verify DNS in your browser
+
+1. Use the browser and VPN or proxy settings you normally use. If you enabled
+   **Browser DoH: blocked**, confirm the policy in `edge://policy`,
+   `chrome://policy` or `about:policies`, depending on the browser.
+2. Open a browser DNS test and compare its reported **DNS resolvers** with the
+   expected resolver for your setup. A relay carries the encrypted query to the
+   resolver. The test sees the server that contacts its DNS infrastructure.
+   The test site can see your browser's public IP and its generated test queries.
+   [DNSCheck Tools](https://dnscheck.tools/)
+3. If you see an unexpected resolver, compare a fresh browser session with the
+   same VPN or proxy settings and a second DNS test. Check the browser's Secure
+   DNS and proxy settings and your VPN's DNS settings. Keep investigating if the
+   results disagree, even if the Dashboard is green.
 
 **Good to know**
 
-- DnsCryptControl makes **zero outbound connections of its own** — no update checks, no telemetry — enforced at build time.
-- It drives the bundled `dnscrypt-proxy`, which fetches and cryptographically verifies its own server lists.
+- DnsCryptControl sends no telemetry and makes no update checks. The bundled `dnscrypt-proxy` fetches and verifies its resolver lists.
+- Optional latency tests contact selected resolvers or relays directly. Optional post-quantum checks contact selected DNSCrypt servers directly. The contacted servers can see your IP address.
 - On a restrictive network (some VMs / NATs), if an anonymized route won't resolve, turn on **Always use TCP** (`force_tcp`) in Configuration → Connection.
 
 ---
 
-*All setups keep the **kill switch on** — if the proxy stops, DNS fails closed, it never
-leaks. Built on [dnscrypt-proxy](https://github.com/DNSCrypt/dnscrypt-proxy).*
+*All three setups keep the **kill switch on** to block direct DNS on the ports
+listed above. Built on [dnscrypt-proxy](https://github.com/DNSCrypt/dnscrypt-proxy).*

@@ -5,7 +5,7 @@ namespace DnsCryptControl.Core.Rules;
 
 /// <summary>
 /// The kind an IP rule (from a blocked_ips / allowed_ips file) is classified into, mirroring
-/// dnscrypt-proxy 2.1.16's <c>LoadIPRules</c> / <c>ParseIPRule</c>. The IP taxonomy is exactly
+/// dnscrypt-proxy 2.1.20's <c>LoadIPRules</c> / <c>ParseIPRule</c>. The IP taxonomy is exactly
 /// three (no substring, no regex, no interior wildcard, no <c>@schedule</c>):
 /// </summary>
 public enum IpRuleKind
@@ -23,8 +23,8 @@ public enum IpRuleKind
 /// <summary>
 /// One parsed IP rule from a blocked_ips / allowed_ips file. The grammar is ONE token per line —
 /// the whole comment-stripped, trimmed line is the rule value (no field splitting, no
-/// <c>@schedule</c>). <see cref="Value"/> is the CANONICAL form (exact IP →
-/// <see cref="IPAddress.ToString"/>; CIDR → <c>networkAddress/prefix</c>; text prefix → the
+/// <c>@schedule</c>). <see cref="Value"/> is the canonical form (exact IP →
+/// the proxy's answer text; CIDR → <c>networkAddress/prefix</c>; text prefix → the
 /// stripped core WITHOUT the trailing <c>'*'</c>); the serializer re-adds the <c>'*'</c> for a
 /// <see cref="IpRuleKind.TextPrefix"/>. <see cref="RawLine"/> and <see cref="TrailingComment"/>
 /// carry provenance for round-trip.
@@ -51,7 +51,7 @@ public sealed record IpRule(
 {
     /// <summary>
     /// Classifies a single comment-stripped, trimmed IP-rule token, replicating dnscrypt-proxy
-    /// 2.1.16's <c>LoadIPRules</c> + <c>ParseIPRule</c> shape, but with STRICTER validation than
+    /// 2.1.20's <c>LoadIPRules</c> + <c>ParseIPRule</c> shape, but with STRICTER validation than
     /// the proxy (whose skip-and-continue leaves silently-ineffective rules = a fail-open OPSEC
     /// hole). Classification order:
     /// <list type="number">
@@ -156,7 +156,13 @@ public sealed record IpRule(
             return false;
         }
 
-        var canonical = ip.ToString();
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            message = $"Mapped AAAA answers are compared as IPv4. Use '{ip.MapToIPv4()}' for this address.";
+            return false;
+        }
+
+        var canonical = AnswerText(ip);
         if (!string.Equals(token, canonical, StringComparison.Ordinal))
         {
             // Non-canonical spelling: the proxy stores the verbatim string and matches by canonical
@@ -167,6 +173,33 @@ public sealed record IpRule(
 
         value = canonical;
         return true;
+    }
+
+    private static string AnswerText(IPAddress address)
+    {
+        string text = address.ToString();
+        if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6 || !text.Contains('.'))
+            return text;
+
+        // .NET also prints dotted octets for some native IPv6 addresses (e.g. ::ffff:0:1:2).
+        // Go's netip.Addr.String uses hex hextets, compressing the first longest zero run.
+        var bytes = address.GetAddressBytes();
+        var hextets = new string[8];
+        int bestStart = 0, bestLength = 1, zeros = 0;
+        for (int i = 0; i < hextets.Length; i++)
+        {
+            int word = (bytes[2 * i] << 8) | bytes[2 * i + 1];
+            hextets[i] = word.ToString("x", CultureInfo.InvariantCulture);
+            zeros = word == 0 ? zeros + 1 : 0;
+            if (zeros > bestLength)
+            {
+                bestLength = zeros;
+                bestStart = i + 1 - zeros;
+            }
+        }
+        return bestLength < 2
+            ? string.Join(':', hextets)
+            : string.Join(':', hextets[..bestStart]) + "::" + string.Join(':', hextets[(bestStart + bestLength)..]);
     }
 
     private static bool ClassifyTextPrefix(
@@ -224,6 +257,27 @@ public sealed record IpRule(
         if (core.Contains('*', StringComparison.Ordinal))
         {
             message = $"'{token}' has an interior '*' — a wildcard may only be the last character";
+            return false;
+        }
+
+        // Once answers are unmapped, their canonical text never contains both IPv6 colons and
+        // dotted IPv4 octets. A broad hex-only prefix such as ::ffff:* can still match native IPv6.
+        int v4Start = core.LastIndexOf(':') + 1;
+        if (v4Start > 0 && token.Contains('.') &&
+            IPAddress.TryParse(core[..v4Start] + "0.0.0.0", out var prefixAddress) && prefixAddress.IsIPv4MappedToIPv6)
+        {
+            string ipv4Rule = token[v4Start..];
+            // With just one octet, the stripped core can still equal an IPv6 hextet at this position.
+            var firstHextet = core[v4Start..];
+            if (core.StartsWith("::ffff:", StringComparison.OrdinalIgnoreCase) && firstHextet.Length is >= 1 and <= 4 &&
+                firstHextet.All(char.IsAsciiHexDigit) && (firstHextet.Length == 1 || firstHextet[0] != '0'))
+            {
+                value = core;
+                findingSeverity = RuleLintSeverity.Warning;
+                message = $"This prefix can match native IPv6. Use '{ipv4Rule}' to match IPv4-mapped AAAA answers.";
+                return true;
+            }
+            message = $"Mapped AAAA answers are compared as IPv4. Use '{ipv4Rule}' for this prefix.";
             return false;
         }
 
@@ -319,6 +373,13 @@ public sealed record IpRule(
         }
 
         var network = new IPAddress(bytes);
+        if (network.IsIPv4MappedToIPv6)
+        {
+            // critbitgo.Net.Add unmaps the address but retains the 96..128-bit mask. MatchIP
+            // looks up an IPv4 answer with a 32-bit mask, so that stored route cannot match.
+            message = $"Mapped AAAA answers are compared as IPv4. Use '{network.MapToIPv4()}/{prefix - 96}' for this network.";
+            return false;
+        }
         value = $"{network}/{prefix}";
 
         if (hostBitsSet)

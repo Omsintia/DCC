@@ -214,25 +214,26 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-                        <TextBlock Text="Skip resolvers incompatible with anonymization (strict)" FontWeight="SemiBold" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-                        <TextBlock Text="Drop servers a relay can't reach, so nothing quietly falls back to a direct, un-anonymized connection."
+                        <TextBlock Text="Strict relay settings" FontWeight="SemiBold" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                        <TextBlock Text="Skip incompatible resolvers and require certificate requests for routed DNSCrypt servers to use their relays."
                                    FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
                     </StackPanel>
-                    <!-- Strict = the strict bundle is applied = the strict banner is null. There is no
-                         un-strict path in the VM (strict is a one-way hardening), so the click always
-                         applies the strict bundle; the checked-state reflects the banner one-way. -->
                     <ui:ToggleSwitch Grid.Column="1"
                                      x:Name="SkipIncompatibleToggle"
+                                     IsChecked="{Binding AreStrictSettingsApplied, Mode=OneWay}"
+                                     AutomationProperties.Name="Strict relay settings"
                                      Click="StrictToggle_Click">
                         <ui:ToggleSwitch.Style>
                             <!-- BasedOn is REQUIRED: a local Style without it discards the WPF-UI default
                                  ToggleSwitch template, so the switch renders as a bare unstyled sliver
                                  (found live in the VM run — same trap as the Coverage InfoBar below). -->
                             <Style TargetType="ui:ToggleSwitch" BasedOn="{StaticResource {x:Type ui:ToggleSwitch}}">
-                                <Setter Property="IsChecked" Value="True" />
                                 <Style.Triggers>
-                                    <DataTrigger Binding="{Binding StrictBannerMessage, Converter={StaticResource NullToVisibility}}" Value="Visible">
-                                        <Setter Property="IsChecked" Value="False" />
+                                    <DataTrigger Binding="{Binding AreStrictSettingsApplied}" Value="True">
+                                        <Setter Property="IsEnabled" Value="False" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsRoutesReadOnly}" Value="True">
+                                        <Setter Property="IsEnabled" Value="False" />
                                     </DataTrigger>
                                 </Style.Triggers>
                             </Style>

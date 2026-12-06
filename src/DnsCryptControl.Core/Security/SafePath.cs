@@ -13,6 +13,23 @@ namespace DnsCryptControl.Core.Security;
 /// </summary>
 public static class SafePath
 {
+    /// <summary>Compares a configured filename against a known managed path, resolving both
+    /// against the config directory. It performs no filesystem access.</summary>
+    public static bool IsManagedPath(string? configured, string baseDirectory, string managedPath)
+    {
+        if (string.IsNullOrWhiteSpace(configured) || string.IsNullOrWhiteSpace(baseDirectory) || string.IsNullOrWhiteSpace(managedPath))
+            return false;
+        try
+        {
+            return string.Equals(Path.GetFullPath(configured, baseDirectory), Path.GetFullPath(managedPath, baseDirectory),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     private static readonly string[] ReservedDeviceNames =
     {
         "CON", "PRN", "AUX", "NUL",

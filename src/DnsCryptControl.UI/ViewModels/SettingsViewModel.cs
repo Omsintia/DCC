@@ -39,6 +39,18 @@ public partial class SettingsViewModel : ObservableObject
     private readonly bool _loaded;
     private bool _suppressStartupHook;
 
+    [ObservableProperty] private string _poolConsentStatus = "";
+    public void RefreshPoolConsent() => PoolConsentStatus = _store.Load().PostQuantumPoolConsent is null
+        ? "Permission to recheck the current pool has not been remembered."
+        : "Permission was remembered for rechecks of the previously approved resolver identities.";
+
+    [RelayCommand]
+    private void RevokePoolConsent()
+    {
+        if (_store.SetPostQuantumPoolConsent(null)) RefreshPoolConsent();
+        else PoolConsentStatus = "Permission is revoked for this session. The preference could not be saved for the next launch.";
+    }
+
     [ObservableProperty]
     private string _selectedTheme = "System";
 

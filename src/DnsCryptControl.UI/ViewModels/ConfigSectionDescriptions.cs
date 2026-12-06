@@ -8,7 +8,7 @@ namespace DnsCryptControl.UI.ViewModels;
 /// <see cref="ConfigSectionViewModel.Description"/> and show no caption.
 /// WP3 seeded "Local DoH"; WP4 authored the remaining 13 groups, so every catalog
 /// group now has an explainer (test-enforced). Every factual claim must stay exactly
-/// true against dnscrypt-proxy 2.1.16 semantics and this app's actual behaviour.
+/// true against dnscrypt-proxy 2.1.21 semantics and this app's actual behaviour.
 /// </summary>
 internal static class ConfigSectionDescriptions
 {
@@ -54,8 +54,8 @@ internal static class ConfigSectionDescriptions
                 "DNS servers: how often server credentials are refreshed, plus privacy " +
                 "and compatibility tweaks. The defaults suit almost everyone, and the " +
                 "debugging options here can weaken privacy if left on. Technical: covers " +
-                "DNSCrypt certificate refresh, TLS session and cipher behaviour for DoH, " +
-                "and optional client certificates for private DoH servers.",
+                "post-quantum key exchange and certificate refresh for DNSCrypt, certificate " +
+                "checks and TLS settings for DoH, and client certificates for private DoH servers.",
 
             ["Connectivity"] =
                 "How dnscrypt-proxy first gets online and copes with unusual networks: " +
@@ -63,9 +63,8 @@ internal static class ConfigSectionDescriptions
                 "network-availability check, offline behaviour, and helpers for Wi-Fi " +
                 "sign-in pages and IPv6-only networks. Your regular lookups are never " +
                 "sent to the plain startup servers — those handle only the proxy's own " +
-                "bootstrap chores. Technical: bootstrap resolvers speak plain DNS and are " +
-                "generally not needed once resolver lists are cached and server addresses " +
-                "are embedded in their stamps.",
+                "bootstrap chores. With no bootstrap setting, the proxy can use 8.8.8.8:53. " +
+                "DnsCryptControl ships explicit off-port-53 settings and cached resolver lists.",
 
             ["Filters & rules"] =
                 "Decides what gets blocked, allowed or rewritten before a lookup is " +

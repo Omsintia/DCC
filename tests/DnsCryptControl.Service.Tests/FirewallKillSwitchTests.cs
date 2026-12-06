@@ -21,6 +21,8 @@ public class FirewallKillSwitchTests : IDisposable
         public int AddCalls { get; private set; }
         public int RemoveCalls { get; private set; }
         public bool FailNextAdd { get; set; }
+        public bool? LocalRulesEnforced { get; set; } = true;
+        public bool RuleVerificationAvailable { get; set; } = true;
 
         public void Add(FirewallRuleDescriptor rule)
         {
@@ -37,6 +39,11 @@ public class FirewallKillSwitchTests : IDisposable
         }
 
         public IReadOnlyCollection<string> ListNames() => Rules.Select(r => r.Name).ToList();
+
+        public bool? CanEnforceLocalRules() => LocalRulesEnforced;
+
+        public bool AreRulesEffective(IReadOnlyCollection<FirewallRuleDescriptor> rules) =>
+            LocalRulesEnforced == true && RuleVerificationAvailable && rules.All(Rules.Contains);
     }
 
     private sealed class ThrowingRemoveStore : IFirewallRuleStore
@@ -162,6 +169,81 @@ public class FirewallKillSwitchTests : IDisposable
     }
 
     [Fact]
+    public void IsKillSwitchActive_rejectsPresentRulesWhenActivePolicyCannotEnforceThem()
+    {
+        var store = new FakeRuleStore();
+        var ks = new FirewallKillSwitch(store, TempBackupStore(), new SafeConfigCheck());
+        Assert.True(ks.SetKillSwitch(true).Success);
+
+        store.LocalRulesEnforced = false;
+
+        Assert.Equal(3, store.Rules.Count);
+        Assert.False(ks.IsKillSwitchActive());
+    }
+
+    [Fact]
+    public void SetKillSwitch_true_whenPolicyCannotEnforceLocalRules_returnsAdvisoryWithoutChanges()
+    {
+        var store = new FakeRuleStore { LocalRulesEnforced = false };
+        var backup = TempBackupStore();
+        var ks = new FirewallKillSwitch(store, backup, new SafeConfigCheck());
+
+        var result = ks.SetKillSwitch(true);
+
+        Assert.False(result.Success);
+        Assert.Equal(PlatformErrorKind.InvalidArgument, result.Error);
+        Assert.Equal(0, store.AddCalls);
+        Assert.Equal(0, store.RemoveCalls);
+        Assert.Null(backup.Load());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public void SetKillSwitch_true_whenNewRulesCannotBeVerified_returnsAdvisoryWithRulesRetained(bool? localRulesEnforced)
+    {
+        var store = new FakeRuleStore { LocalRulesEnforced = localRulesEnforced, RuleVerificationAvailable = false };
+        var backup = TempBackupStore();
+        var ks = new FirewallKillSwitch(store, backup, new SafeConfigCheck());
+
+        var result = ks.SetKillSwitch(true);
+
+        Assert.False(result.Success);
+        Assert.Equal(PlatformErrorKind.InvalidArgument, result.Error);
+        Assert.Equal(3, store.Rules.Count);
+        Assert.Equal(3, backup.Load()!.AddedFirewallRuleNames.Count);
+        Assert.False(ks.IsKillSwitchActive());
+    }
+
+    [Fact]
+    public void ComRuleVerification_rejectsDisabledOrNarrowedRules()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        // A detached rule exercises COM's real default representation without touching the firewall.
+        var type = Type.GetTypeFromProgID("HNetCfg.FWRule", throwOnError: true)!;
+        dynamic rule = Activator.CreateInstance(type)!;
+        var expected = new FirewallRuleDescriptor(FirewallKillSwitch.RuleNameUdp53, "DNS block", 17, "53");
+        rule.Name = expected.Name;
+        rule.Direction = 2;
+        rule.Protocol = 17;
+        rule.RemotePorts = "53";
+        rule.RemoteAddresses = "*";
+        rule.Action = 0;
+        rule.Profiles = 0x7FFFFFFF;
+        rule.Enabled = true;
+
+        Assert.True(ComFirewallRuleStore.MatchesRule((object)rule, expected));
+
+        rule.Enabled = false;
+        Assert.False(ComFirewallRuleStore.MatchesRule((object)rule, expected));
+        rule.Enabled = true;
+
+        rule.RemoteAddresses = "192.0.2.1";
+        Assert.False(ComFirewallRuleStore.MatchesRule((object)rule, expected));
+    }
+
+    [Fact]
     public void SetKillSwitch_true_recordsRuleNamesIntoBackupStore()
     {
         var store = new FakeRuleStore();
@@ -263,16 +345,35 @@ public class FirewallKillSwitchTests : IDisposable
     }
 
     // ---------------------------------------------------------------------------
-    // ManualIntegration: COM round-trip (live firewall; elevation required).
+    // ManualIntegration: fresh disposable guest only.
     // ---------------------------------------------------------------------------
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
+    public void Com_detectsEffectiveKillSwitchRules_onProtectedGuest()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        // The installed signed app must already be protecting this guest with its kill switch on.
+        // This verifies the actual policy and rule observations without changing the guest.
+        var store = new ComFirewallRuleStore();
+        FirewallRuleDescriptor[] expected =
+        [
+            new(FirewallKillSwitch.RuleNameUdp53, FirewallKillSwitch.RuleDescription, 17, "53"),
+            new(FirewallKillSwitch.RuleNameTcp53, FirewallKillSwitch.RuleDescription, 6, "53"),
+            new(FirewallKillSwitch.RuleNameTcp853, FirewallKillSwitch.RuleDescription, 6, "853"),
+        ];
+
+        Assert.True(store.CanEnforceLocalRules());
+        Assert.True(store.AreRulesEffective(expected));
+    }
+
+    [Trait("Category", "ManualIntegration")]
+    [DisposableVmFact]
     public void Com_endToEnd_killSwitch_addsDetectsRemoves_onLiveFirewall()
     {
         if (!OperatingSystem.IsWindows()) return;
-        // Requires elevation + Windows Firewall service (MpsSvc) running. The ManualIntegration
-        // trait keeps this out of CI (Category!=ManualIntegration); run it explicitly as Administrator.
+        // Requires the confirmed disposable-VM harness, elevation and the Windows Firewall service.
         var ks = new FirewallKillSwitch(new ComFirewallRuleStore(), TempBackupStore(), new SafeConfigCheck());
         Assert.True(ks.SetKillSwitch(true).Success);
         Assert.True(ks.IsKillSwitchActive());

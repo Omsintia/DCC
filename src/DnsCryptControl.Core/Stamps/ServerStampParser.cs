@@ -6,7 +6,7 @@ namespace DnsCryptControl.Core.Stamps;
 /// <summary>
 /// Parses <c>sdns://</c> DNS Stamps. Fail-closed: never throws on hostile input — every
 /// malformed/unsupported case returns a typed <see cref="StampParseError"/>. Targets the
-/// dnscrypt-proxy 2.1.16 vendored parser semantics (the version this app ships), with
+/// stamp parser vendored by dnscrypt-proxy 2.1.21, with
 /// deliberate hardening divergences documented per field:
 /// <list type="bullet">
 ///   <item>base64url is strict — padding, whitespace, non-url alphabet, and non-canonical
@@ -68,7 +68,7 @@ public static class ServerStampParser
         var protocol = (StampProtocol)protocolByte;
 
         var reader = new StampReader(bytes, 1); // byte 0 is the protocol id
-        return protocol switch
+        var parsed = protocol switch
         {
             StampProtocol.PlainDns => ParsePlainDns(reader, out stamp, out error),
             StampProtocol.DnsCrypt => ParseDnsCrypt(reader, out stamp, out error),
@@ -80,6 +80,22 @@ public static class ServerStampParser
             StampProtocol.ODoHRelay => ParseHttpLike(reader, protocol, out stamp, out error),
             _ => Fail(StampParseErrorKind.UnknownProtocol, "unreachable", out error),
         };
+        // Some complete but abnormally short field sequences are rejected by the tagged constructors.
+        var minLength = protocol switch
+        {
+            StampProtocol.PlainDns => 11,
+            StampProtocol.DnsCrypt => 66,
+            StampProtocol.DoH => 15,
+            StampProtocol.ODoHTarget => 12,
+            StampProtocol.DnsCryptRelay => 9,
+            _ => 13, // DoT, DoQ, ODoH relay
+        };
+        if (parsed && bytes.Length < minLength)
+        {
+            stamp = null;
+            return Fail(StampParseErrorKind.Truncated, "stamp is shorter than the protocol minimum", out error);
+        }
+        return parsed;
     }
 
     /// <summary>
@@ -137,7 +153,7 @@ public static class ServerStampParser
         if (!r.TryReadProps(out var props, out error)) return false;
         if (!r.TryReadLp(LpBound.Final, out var addrBytes, out error)) return false;
         if (!TryDecodeString(addrBytes, out var addr, out error)) return false;
-        if (!TryNormalizeAddress(addr, 53, allowEmptyHost: false, out var ip, out var port, out _, out error)) return false;
+        if (!TryNormalizeAddress(addr, 53, allowPort: true, out var ip, out var port, out error)) return false;
         if (!r.AtEnd) return Fail(StampParseErrorKind.TrailingGarbage, "bytes after plain-DNS address", out error);
         stamp = Build(StampProtocol.PlainDns, props, ip, port);
         return true;
@@ -149,7 +165,7 @@ public static class ServerStampParser
         stamp = null;
         if (!r.TryReadLp(LpBound.Final, out var addrBytes, out error)) return false;
         if (!TryDecodeString(addrBytes, out var addr, out error)) return false;
-        if (!TryNormalizeAddress(addr, 443, allowEmptyHost: false, out var ip, out var port, out _, out error)) return false;
+        if (!TryNormalizeAddress(addr, 443, allowPort: true, out var ip, out var port, out error)) return false;
         if (!r.AtEnd) return Fail(StampParseErrorKind.TrailingGarbage, "bytes after relay address", out error);
         stamp = Build(StampProtocol.DnsCryptRelay, props: 0, ip, port);
         return true;
@@ -167,7 +183,7 @@ public static class ServerStampParser
         if (pk.Length != 32)
             return Fail(StampParseErrorKind.InvalidPublicKeyLength, $"DNSCrypt public key is {pk.Length} bytes, expected 32", out error);
         if (!TryDecodeString(addrBytes, out var addr, out error)) return false;
-        if (!TryNormalizeAddress(addr, 443, allowEmptyHost: false, out var ip, out var port, out _, out error)) return false;
+        if (!TryNormalizeAddress(addr, 443, allowPort: true, out var ip, out var port, out error)) return false;
         if (!TryDecodeString(providerBytes, out var provider, out error)) return false;
         if (!r.AtEnd) return Fail(StampParseErrorKind.TrailingGarbage, "bytes after DNSCrypt provider name", out error);
 
@@ -215,7 +231,8 @@ public static class ServerStampParser
 
         if (!TryDecodeString(hostBytes, out var hostname, out error)) return false;
         if (!TryDecodeString(pathBytes, out var path, out error)) return false;
-        stamp = Build(StampProtocol.ODoHTarget, props, addressIp: null, port: HostnamePort(hostname, 443),
+        if (!TryHostnamePort(hostname, 443, out var port, out error)) return false;
+        stamp = Build(StampProtocol.ODoHTarget, props, addressIp: null, port: port,
             hostname: hostname, path: path);
         return true;
     }
@@ -232,26 +249,14 @@ public static class ServerStampParser
         string? path = null;
         if (pathBytes is not null && !TryDecodeString(pathBytes, out path, out error)) return false;
 
-        string? ip;
-        int port;
-        var masterStrict = false;
-        if (addr.Length == 0)
-        {
-            // hostname-only: no probe IP; the effective port comes from the hostname.
-            ip = null;
-            port = HostnamePort(hostname, defaultPort);
-        }
-        else
-        {
-            if (!TryNormalizeAddress(addr, defaultPort, allowEmptyHost: protocol is StampProtocol.DoT or StampProtocol.DoQ,
-                    out ip, out port, out var addrHadPort, out error))
-                return false;
-            // master requires a bare IP (no port) in the addr for HTTP/TLS-like stamps; 2.1.16 allows it.
-            if (addrHadPort) masterStrict = true;
-        }
+        // validateAddrAndHostname in the tagged library accepts only a bare IP here.
+        // The optional port belongs to the hostname even when the stamp supplies an IP.
+        string? ip = null;
+        if (addr.Length > 0 && !TryNormalizeAddress(addr, defaultPort, allowPort: false, out ip, out _, out error))
+            return false;
+        if (!TryHostnamePort(hostname, defaultPort, out var port, out error)) return false;
 
-        stamp = Build(protocol, props, ip, port, hashes: hashes, hostname: hostname, path: path,
-            bootstrapIps: bootstrap, masterStrict: masterStrict);
+        stamp = Build(protocol, props, ip, port, hashes: hashes, hostname: hostname, path: path, bootstrapIps: bootstrap);
         return true;
     }
 
@@ -261,10 +266,10 @@ public static class ServerStampParser
         StampProtocol protocol, ulong props, string? addressIp, int port,
         byte[]? publicKey = null, string? providerName = null,
         IReadOnlyList<byte[]>? hashes = null, string? hostname = null, string? path = null,
-        IReadOnlyList<string>? bootstrapIps = null, bool masterStrict = false)
+        IReadOnlyList<string>? bootstrapIps = null)
         => new(protocol, props, addressIp, port, publicKey, providerName,
             hashes ?? Array.Empty<byte[]>(), hostname, path,
-            bootstrapIps ?? Array.Empty<string>(), masterStrict);
+            bootstrapIps ?? Array.Empty<string>(), MasterStrictWarning: false);
 
     private static bool Fail(StampParseErrorKind kind, string detail, out StampParseError error)
     {
@@ -285,12 +290,11 @@ public static class ServerStampParser
 
     /// <summary>Splits an <c>addr[:port]</c> (bracketed IPv6 supported), validates the host as an IP, applies the default port.</summary>
     private static bool TryNormalizeAddress(
-        string addr, int defaultPort, bool allowEmptyHost,
-        out string? ip, out int port, out bool hadPort, out StampParseError error)
+        string addr, int defaultPort, bool allowPort,
+        out string? ip, out int port, out StampParseError error)
     {
         ip = null;
         port = defaultPort;
-        hadPort = false;
         string host;
         string? portStr = null;
         var wasBracketed = false;
@@ -325,14 +329,14 @@ public static class ServerStampParser
 
         if (portStr is not null)
         {
+            if (!allowPort)
+                return Fail(StampParseErrorKind.InvalidAddress, "put the port in the stamp hostname, not the IP address", out error);
             if (!TryParsePort(portStr, out port))
                 return Fail(StampParseErrorKind.InvalidPort, $"invalid port '{portStr}'", out error);
-            hadPort = true;
         }
 
         if (host.Length == 0)
         {
-            if (allowEmptyHost && hadPort) { ip = null; error = StampParseError.None; return true; } // DoT/DoQ ":port" quirk
             return Fail(StampParseErrorKind.InvalidAddress, "empty address host", out error);
         }
 
@@ -367,20 +371,15 @@ public static class ServerStampParser
         return true;
     }
 
-    /// <summary>Best-effort effective port from a hostname[:port] string (no IP validation — hostnames are display/SNI).</summary>
-    private static int HostnamePort(string hostname, int defaultPort)
+    // Mirrors go-dnsstamps stripAndValidatePort: a colon inside a bracketed IPv6 host is not a port.
+    private static bool TryHostnamePort(string hostname, int defaultPort, out int port, out StampParseError error)
     {
-        if (hostname.StartsWith('['))
-        {
-            var close = hostname.IndexOf(']');
-            if (close >= 0 && close + 1 < hostname.Length && hostname[close + 1] == ':'
-                && TryParsePort(hostname[(close + 2)..], out var pv6)) return pv6;
-            return defaultPort;
-        }
-        var first = hostname.IndexOf(':');
-        var last = hostname.LastIndexOf(':');
-        if (last >= 0 && last == first && TryParsePort(hostname[(last + 1)..], out var p)) return p;
-        return defaultPort;
+        port = defaultPort;
+        error = StampParseError.None;
+        var colon = hostname.LastIndexOf(':');
+        if (colon < 0 || colon < hostname.LastIndexOf(']')) return true;
+        if (TryParsePort(hostname[(colon + 1)..], out port)) return true;
+        return Fail(StampParseErrorKind.InvalidPort, "invalid port in the stamp hostname", out error);
     }
 
     private static bool TryDecodeBase64Url(string s, out byte[] bytes, out StampParseError error)

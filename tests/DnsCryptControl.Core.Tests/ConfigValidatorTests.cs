@@ -7,6 +7,38 @@ namespace DnsCryptControl.Core.Tests;
 
 public class ConfigValidatorTests
 {
+    [Theory]
+    [InlineData("server_names = [42]", "server_names")]
+    [InlineData("[anonymized_dns]\nroutes = ['relay']", "anonymized_dns.routes")]
+    [InlineData("max_clients = { value = 250 }", "max_clients")]
+    [InlineData("[query_log]\nformat = { value = 'tsv' }", "query_log.format")]
+    [InlineData("query_log = false", "query_log")]
+    public void Known_settings_require_the_declared_container_and_element_types(string toml, string path)
+    {
+        var report = ConfigValidator.Validate(TomlConfigDocument.Parse(toml));
+        Assert.Contains(report.Issues, issue => issue.KeyPath == path && issue.Severity == ValidationSeverity.Error);
+    }
+
+    [Fact]
+    public void Unknown_section_remains_forward_compatible()
+    {
+        var report = ConfigValidator.Validate(TomlConfigDocument.Parse("[future_options]\nitems = [37]\n"));
+        Assert.True(report.IsValid);
+        Assert.Contains(report.Issues, issue => issue.KeyPath == "future_options" && issue.Severity == ValidationSeverity.Warning);
+    }
+
+    [Theory]
+    [InlineData("[0, 49199, 65535]", true)]
+    [InlineData("[]", true)]
+    [InlineData("['49199']", false)]
+    [InlineData("[-1]", false)]
+    [InlineData("[65536]", false)]
+    public void Tls_cipher_suite_accepts_unsigned_16_bit_TOML_integers(string list, bool valid)
+    {
+        var report = ConfigValidator.Validate(TomlConfigDocument.Parse("tls_cipher_suite = " + list));
+        Assert.Equal(valid, report.IsValid);
+    }
+
     [Fact]
     public void Validate_syntaxError_isError()
     {
@@ -21,6 +53,15 @@ public class ConfigValidatorTests
         var report = ConfigValidator.Validate(TomlConfigDocument.Parse(
             "max_clients = 250\nrequire_nolog = true\n"));
         Assert.True(report.IsValid);
+    }
+
+    [Theory]
+    [InlineData("pqdnscrypt")]
+    [InlineData("doh_check_cert_hashes_on_connect")]
+    public void Validate_certificate_switch_requires_a_TOML_boolean(string key)
+    {
+        var report = ConfigValidator.Validate(TomlConfigDocument.Parse(key + " = 'false'"));
+        Assert.Contains(report.Issues, i => i.KeyPath == key && i.Severity == ValidationSeverity.Error);
     }
 
     [Fact]

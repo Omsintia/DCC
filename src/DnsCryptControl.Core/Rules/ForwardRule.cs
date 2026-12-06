@@ -6,7 +6,7 @@ namespace DnsCryptControl.Core.Rules;
 /// <summary>
 /// One parsed forwarding rule from a forwarding_rules file: a <see cref="Domain"/> (a SUFFIX match,
 /// or the root <c>"."</c> catch-all) mapped to an ordered list of <see cref="Servers"/>. The
-/// grammar (from <c>parseForwardFile</c> in dnscrypt-proxy 2.1.16's <c>plugin_forward.go</c>)
+/// grammar (from <c>parseForwardFile</c> in dnscrypt-proxy 2.1.20's <c>plugin_forward.go</c>)
 /// splits each meaningful line on the FIRST whitespace only: the domain, then the ENTIRE trimmed
 /// remainder as a comma-separated server list.
 /// <para>
@@ -28,6 +28,12 @@ public sealed record ForwardRule(
     string RawLine,
     string? TrailingComment)
 {
+    /// <summary>Prefix for sending the entire resolver list over TCP through the top-level proxy.</summary>
+    public const string ProxyPrefix = "$PROXY:";
+
+    /// <summary>Whether every resolver on this line uses the configured proxy.</summary>
+    public bool ViaProxy { get; init; }
+
     /// <summary>The case-SENSITIVE forward-to-bootstrap-resolvers keyword.</summary>
     public const string Bootstrap = "$BOOTSTRAP";
 
@@ -151,7 +157,7 @@ public sealed record ForwardRule(
         // matches these case-SENSITIVELY and silently drops an unknown '$...' token.
         if (token.StartsWith('$'))
         {
-            error = $"'{token}' is not a recognized forwarding keyword — the proxy accepts only $BOOTSTRAP, $DHCP and $RESOLVCONF:<path> (case-sensitive) and silently drops anything else";
+            error = $"'{token}' is not a recognized server keyword. Use $BOOTSTRAP, $DHCP or $RESOLVCONF:<path>. The case-sensitive $PROXY: prefix belongs at the start of the server list.";
             return false;
         }
 
@@ -309,21 +315,20 @@ public sealed record ForwardRule(
             return true;
         }
 
-        error = $"'{token}' is not a valid resolver — expected an IP (v4/v6, optional :port) or a $BOOTSTRAP/$DHCP/$RESOLVCONF:<path> keyword";
+        error = $"'{token}' is not a valid resolver address. Use an IPv4 or IPv6 address with an optional port.";
         return false;
     }
 
     /// <summary>
-    /// Parses <paramref name="text"/> as an IP literal AND requires its canonical
-    /// <see cref="IPAddress.ToString"/> to round-trip to the SAME text — matching Go
-    /// <c>net.ParseIP</c> (rejecting the leading-zero / short-dotted / zone-id forms .NET's lenient
-    /// parser accepts), so we never emit a form the proxy would treat differently. Mirrors the A2/A3
-    /// canonical guard.
+    /// Go's net.ParseIP accepts uppercase and expanded IPv6 literals. Exclude brackets and zone IDs
+    /// from the host itself, and require four canonical decimal octets for IPv4.
     /// </summary>
     private static bool TryCanonicalizeIp(string text, out IPAddress ip)
     {
         if (IPAddress.TryParse(text, out var parsed) &&
-            string.Equals(text, parsed.ToString(), StringComparison.Ordinal))
+            (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                ? text.All(c => char.IsAsciiHexDigit(c) || c is ':' or '.')
+                : string.Equals(text, parsed.ToString(), StringComparison.Ordinal)))
         {
             ip = parsed;
             return true;

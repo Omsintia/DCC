@@ -1,6 +1,7 @@
 using DnsCryptControl.Ipc;
 using DnsCryptControl.Ipc.Commands;
 using DnsCryptControl.Platform.Diagnostics;
+using DnsCryptControl.Platform;
 using DnsCryptControl.UI.Services;
 
 namespace DnsCryptControl.UI.Tests.Fakes;
@@ -15,11 +16,46 @@ namespace DnsCryptControl.UI.Tests.Fakes;
 /// </summary>
 internal sealed class FakeHelperClient : IHelperClient
 {
+    public List<string[]> PostQuantumCalls { get; } = new();
+    public Func<string[], CancellationToken, Task<Result<PostQuantumServerResult[]>?>>? PostQuantumHandler { get; set; }
+    public Task<Result<PostQuantumServerResult[]>?> CheckPostQuantumAsync(string[] serverNames, CancellationToken ct)
+    {
+        PostQuantumCalls.Add(serverNames);
+        return PostQuantumHandler?.Invoke(serverNames, ct) ?? Task.FromResult<Result<PostQuantumServerResult[]>?>(null);
+    }
     public List<bool> EnableCalls { get; } = new();
     public int DisableCalls { get; private set; }
     public int GetStatusCalls { get; private set; }
     public int RunDiagnosticsCalls { get; private set; }
     public int RestartProxyCalls { get; private set; }
+    public List<ApplyConfigPayload> ApplyConfigCalls { get; } = new();
+    public List<Guid> ApplyLookupCalls { get; } = new();
+    public List<Guid> RestoreApplyCalls { get; } = new();
+    public Func<ApplyConfigPayload, CancellationToken, Task<Result<ConfigApplyResult>?>>? ApplyConfigHandler { get; set; }
+    public Func<Guid, CancellationToken, Task<Result<ConfigApplyResult>?>>? ApplyLookupHandler { get; set; }
+    public Func<Guid, CancellationToken, Task<Result<ConfigApplyResult>?>>? RestoreApplyHandler { get; set; }
+
+    public Task<Result<ConfigApplyResult>?> RestoreConfigApplyAsync(Guid operationId, CancellationToken ct)
+    {
+        RestoreApplyCalls.Add(operationId);
+        return RestoreApplyHandler?.Invoke(operationId, ct) ?? Task.FromResult<Result<ConfigApplyResult>?>(
+            Result<ConfigApplyResult>.Ok(new(operationId, ConfigApplyState.Restored)));
+    }
+
+    public Task<Result<ConfigApplyResult>?> ApplyConfigAsync(ApplyConfigPayload payload, CancellationToken ct)
+    {
+        ApplyConfigCalls.Add(payload);
+        return ApplyConfigHandler?.Invoke(payload, ct) ?? Task.FromResult<Result<ConfigApplyResult>?>(
+            Result<ConfigApplyResult>.Ok(new(payload.OperationId, ConfigApplyState.Applied)));
+    }
+
+    public Task<Result<ConfigApplyResult>?> GetConfigApplyResultAsync(Guid? operationId, CancellationToken ct)
+    {
+        var id = operationId ?? Guid.Empty;
+        ApplyLookupCalls.Add(id);
+        return ApplyLookupHandler?.Invoke(id, ct) ?? Task.FromResult<Result<ConfigApplyResult>?>(
+            Result<ConfigApplyResult>.Ok(new(id, ConfigApplyState.Unknown)));
+    }
 
     /// <summary>Per-call argument record: E3's double-save test asserts the exact
     /// (text, sha) pair each save carried.</summary>

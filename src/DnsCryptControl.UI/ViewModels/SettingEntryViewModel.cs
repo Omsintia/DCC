@@ -24,6 +24,7 @@ public partial class SettingEntryViewModel : ObservableObject
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         KeyPath = descriptor.KeyPath;
+        DisplayName = descriptor.DisplayName ?? descriptor.KeyPath;
         ValueType = descriptor.Type;
         Doc = descriptor.Doc;
         Friendly = descriptor.Friendly;
@@ -31,11 +32,13 @@ public partial class SettingEntryViewModel : ObservableObject
         Group = descriptor.Group;
         Deprecated = descriptor.Deprecated;
         ReplacedBy = descriptor.ReplacedBy;
-        IsRawOnly = descriptor.Type is SettingValueType.Table or SettingValueType.TableArray
+        IsRawOnly = descriptor.Type is SettingValueType.Table or SettingValueType.TableArray or SettingValueType.UInt16Array
             || DynamicSections.Contains(descriptor.Section, StringComparer.Ordinal);
     }
 
     public string KeyPath { get; }
+
+    public string DisplayName { get; }
 
     public SettingValueType ValueType { get; }
 
@@ -88,6 +91,7 @@ public partial class SettingEntryViewModel : ObservableObject
     /// so users can find keys by everyday words.</summary>
     internal bool MatchesFilter(string filterText) =>
         KeyPath.Contains(filterText, StringComparison.OrdinalIgnoreCase)
+        || DisplayName.Contains(filterText, StringComparison.OrdinalIgnoreCase)
         || Doc.Contains(filterText, StringComparison.OrdinalIgnoreCase)
         || (Friendly?.Contains(filterText, StringComparison.OrdinalIgnoreCase) ?? false);
 

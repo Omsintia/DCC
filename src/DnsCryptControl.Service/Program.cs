@@ -5,6 +5,14 @@ using Microsoft.Extensions.Logging;
 using DnsCryptControl.Service;
 using DnsCryptControl.Service.Windows;
 
+// The installer uses the deployed executable to verify runtime startup before service and trust
+// setup. Reaching this branch demonstrates that the bundled runtime can enter managed code.
+if (args is ["--runtime-preflight"])
+{
+    Environment.ExitCode = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) ? 0 : 1;
+    return;
+}
+
 // High-performance log delegates (CA1848 — no string-interpolation at call site).
 Action<ILogger, Exception?> logPlaceholderThumbprint =
     LoggerMessage.Define(
