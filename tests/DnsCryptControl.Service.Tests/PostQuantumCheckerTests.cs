@@ -242,9 +242,12 @@ public sealed class PostQuantumCheckerTests
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stalled = new TaskCompletionSource<CertificateProbeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var checker = new PostQuantumChecker(() => Policy("", false, Entry("server")),
+        var policy = new PostQuantumProbePolicy(TomlConfigDocument.Parse(""), [Entry("server")]);
+        var checker = new PostQuantumChecker(() => new PostQuantumCatalogLease(policy, false),
             (_, _) => { entered.SetResult(); return stalled.Task; }, new Clock(), TimeSpan.FromMilliseconds(650));
-        var running = Task.Run(() => checker.Check(["server"]));
+        // The synchronous caller must leave a pool thread available for the checker to start its probe.
+        var running = Task.Factory.StartNew(() => checker.Check(["server"]),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
