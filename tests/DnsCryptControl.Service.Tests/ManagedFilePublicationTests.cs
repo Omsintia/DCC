@@ -137,6 +137,10 @@ public sealed class ManagedFilePublicationTests : IDisposable
             var observedPermissions = Permissions(live);
             var expectedDescriptor = new RawSecurityDescriptor(staged.GetSecurityDescriptorBinaryForm(), 0);
             var actualDescriptor = new RawSecurityDescriptor(observed.GetSecurityDescriptorBinaryForm(), 0);
+            var principals = new Dictionary<SecurityIdentifier, int>();
+            var encodings = new Dictionary<string, int>(StringComparer.Ordinal);
+            var stagedAces = DescribeAces(expectedDescriptor.DiscretionaryAcl, principals, encodings);
+            var publishedAces = DescribeAces(actualDescriptor.DiscretionaryAcl, principals, encodings);
             replacementObservation =
                 $"Bytes match: {stagedBytes.AsSpan().SequenceEqual(File.ReadAllBytes(path))}; " +
                 $"owner matches: {Equals(expectedDescriptor.Owner, actualDescriptor.Owner)}; " +
@@ -144,7 +148,8 @@ public sealed class ManagedFilePublicationTests : IDisposable
                 $"control flags: {expectedDescriptor.ControlFlags} -> {actualDescriptor.ControlFlags}; " +
                 $"ordered DACL matches: {stagedPermissions.OrderedAces == observedPermissions.OrderedAces}; " +
                 $"protection matches: {stagedPermissions.Protected == observedPermissions.Protected}; " +
-                $"DACL revision: {expectedDescriptor.DiscretionaryAcl?.Revision} -> {actualDescriptor.DiscretionaryAcl?.Revision}.";
+                $"DACL revision: {expectedDescriptor.DiscretionaryAcl?.Revision} -> {actualDescriptor.DiscretionaryAcl?.Revision}. " +
+                $"ACE observation: [{stagedAces}] -> [{publishedAces}].";
         });
 
         var result = store.WriteConfigIfBaseMatches("max_clients = 2", Hash("max_clients = 1"));
@@ -188,6 +193,30 @@ public sealed class ManagedFilePublicationTests : IDisposable
         var entries = new byte[raw.BinaryLength];
         raw.GetBinaryForm(entries, 0);
         return (security.AreAccessRulesProtected, Convert.ToHexString(entries));
+    }
+
+    private static string DescribeAces(RawAcl? acl, Dictionary<SecurityIdentifier, int> principals,
+        Dictionary<string, int> encodings)
+    {
+        if (acl is null) return "absent";
+        var entries = new List<string>(acl.Count);
+        foreach (GenericAce ace in acl)
+        {
+            var bytes = new byte[ace.BinaryLength];
+            ace.GetBinaryForm(bytes, 0);
+            var encoding = Convert.ToHexString(bytes);
+            if (!encodings.TryGetValue(encoding, out int encodedId))
+                encodings.Add(encoding, encodedId = encodings.Count + 1);
+            var description = $"ace{encodedId}:{ace.AceType}/{ace.AceFlags}";
+            if (ace is KnownAce known)
+            {
+                if (!principals.TryGetValue(known.SecurityIdentifier, out int principalId))
+                    principals.Add(known.SecurityIdentifier, principalId = principals.Count + 1);
+                description += $"/principal{principalId}/0x{known.AccessMask:X8}";
+            }
+            entries.Add(description);
+        }
+        return $"{acl.BinaryLength} bytes; {string.Join(", ", entries)}";
     }
 
     [Fact]
