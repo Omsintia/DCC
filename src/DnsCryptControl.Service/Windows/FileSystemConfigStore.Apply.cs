@@ -131,6 +131,7 @@ public sealed partial class FileSystemConfigStore
             {
                 try
                 {
+                    ManagedFileReplacement.RecoverDirectory(store._paths.BaseDir);
                     var read = Journal.Inspect();
                     if (!read.Success || read.Value is null)
                         return PlatformResult<bool>.Fail(read.Error, read.Message ?? "Cannot read the apply journal.");

@@ -1,4 +1,5 @@
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using DnsCryptControl.Core.Security;
 using DnsCryptControl.Service.State;
@@ -93,6 +94,9 @@ internal static class ManagedFilePermissions
 
     internal static bool SameFileAccess(FileSecurity first, FileSecurity second)
         => ComparisonBytes(first).AsSpan().SequenceEqual(ComparisonBytes(second));
+
+    internal static string AccessFingerprint(FileSecurity security) =>
+        Convert.ToHexString(SHA256.HashData(ComparisonBytes(security)));
 
     private static byte[] ComparisonBytes(FileSecurity security)
     {

@@ -120,10 +120,20 @@ internal sealed partial class ManagedTransactionStorage
 
     public void Save(ManagedTransactionDocument doc) =>
         Publish(_manifest, JsonSerializer.SerializeToUtf8Bytes(doc, ManagedTransactionJson.Default.ManagedTransactionDocument));
-    public byte[]? ReadLive(RuleFileKind? kind) => Read(LivePath(kind), MaxFileBytes);
+    public byte[]? ReadLive(RuleFileKind? kind)
+    {
+        var path = LivePath(kind);
+        ManagedFileReplacement.RecoverFile(path);
+        return Read(path, MaxFileBytes);
+    }
     public void Snapshot(RuleFileKind? kind, byte[] bytes) => Publish(OriginalPath(kind), bytes);
 
-    public string? LiveHash(RuleFileKind? kind) => FileHash(LivePath(kind));
+    public string? LiveHash(RuleFileKind? kind)
+    {
+        var path = LivePath(kind);
+        ManagedFileReplacement.RecoverFile(path);
+        return FileHash(path);
+    }
 
     public void VerifyDisplacement(ManagedFileEntry entry, string? liveHash, bool acknowledged)
     {
@@ -177,6 +187,7 @@ internal sealed partial class ManagedTransactionStorage
     public void Restore(ManagedFileEntry entry, Guid operationId, Func<string?> verifyLive)
     {
         string path = LivePath(entry.Kind);
+        ManagedFileReplacement.RecoverFile(path);
         var original = VerifiedOriginal(entry);
         var live = ManagedFilePublication.ReadFile(path, trusted: true);
         if (original is null)
@@ -216,15 +227,14 @@ internal sealed partial class ManagedTransactionStorage
                 throw new ManagedFileConflict("Rollback has an earlier displaced file to reconcile.");
             if (!ManagedFilePermissions.SameFileAccess(live.Security, ManagedFilePermissions.ReadTrustedFileAccess(path)))
                 throw new ManagedFileConflict("The managed file access policy changed during rollback. Reload before retrying.");
-            // Keep the file displaced at the actual replacement, including across helper restarts.
-            File.Replace(temp, path, archive);
+            ManagedFileReplacement.Publish(temp, path, archive, live, entry.Original!, live.Security);
             VerifyRestoreDisplacement(entry, operationId, mustExist: true);
             if (!ManagedFilePermissions.SameFileAccess(live.Security, ManagedFilePermissions.ReadTrustedFileAccess(path)))
                 throw new ManagedFileConflict("The managed file access policy changed after rollback publication.");
         }
         finally
         {
-            TryDelete(temp);
+            if (!ManagedFileReplacement.HasReceipt(temp)) TryDelete(temp);
         }
     }
 
@@ -310,7 +320,7 @@ internal sealed partial class ManagedTransactionStorage
     [LibraryImport("kernel32.dll", EntryPoint = "MoveFileExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool MoveFileEx(string existing, string replacement, uint flags);
+    internal static partial bool MoveFileEx(string existing, string replacement, uint flags);
 
     // Check ancestors before descendants; File.Exists alone suppresses access errors and cannot
     // distinguish a missing file from an unsafe link or an unreadable journal.

@@ -15,7 +15,7 @@ namespace DnsCryptControl.Service.Windows;
 
 /// <summary>
 /// Real IConfigStore: writes dnscrypt-proxy's config + rule files into the protected dir
-/// with atomic replacement. Explicit apply operations and managed rule uploads also record
+/// with recoverable replacement. Explicit apply operations and managed rule uploads also record
 /// their original bytes before publishing, for recovery after a rejected restart.
 /// Every path is SafePath-confined to the base dir, and the directory/file ACLs are tightened
 /// to SYSTEM/Admins-write before content is written (CWE-276).
@@ -28,7 +28,7 @@ public sealed partial class FileSystemConfigStore : IConfigStore
     private readonly ManagedFileTransaction _transaction;
     private static readonly UTF8Encoding FileEncoding = new(false, true);
     private readonly Func<RuleFileKind, string, TomlConfigDocument, PlatformResult> _checkNameList;
-    private readonly Action<string, string, string?> _publish;
+    private readonly Action<string, string, string?>? _publish;
     private Action<bool>? _queryCaptureChanged;
 
     public FileSystemConfigStore(ProtectedPaths paths) : this(paths, new NameListPreflight(paths).Check) { }
@@ -40,21 +40,25 @@ public sealed partial class FileSystemConfigStore : IConfigStore
         _paths = paths;
         _transaction = new ManagedFileTransaction(paths);
         _checkNameList = checkNameList;
-        _publish = publish ?? PublishFile;
+        _publish = publish;
     }
 
     public PlatformResult<string> ReadConfig()
     {
-        try
+        lock (_configWriteLock)
         {
-            if (!File.Exists(_paths.ConfigFile))
-                return PlatformResult<string>.Fail(PlatformErrorKind.NotFound, "config not found");
-            ManagedFilePermissions.VerifyTrustedDirectory(_paths.BaseDir);
-            _ = ManagedFilePermissions.ReadTrustedFileAccess(_paths.ConfigFile);
-            return PlatformResult<string>.Ok(File.ReadAllText(_paths.ConfigFile));
+            try
+            {
+                ManagedFileReplacement.RecoverFile(_paths.ConfigFile);
+                if (!File.Exists(_paths.ConfigFile))
+                    return PlatformResult<string>.Fail(PlatformErrorKind.NotFound, "config not found");
+                ManagedFilePermissions.VerifyTrustedDirectory(_paths.BaseDir);
+                _ = ManagedFilePermissions.ReadTrustedFileAccess(_paths.ConfigFile);
+                return PlatformResult<string>.Ok(File.ReadAllText(_paths.ConfigFile));
+            }
+            catch (IOException ex) { return PlatformResult<string>.Fail(PlatformErrorKind.OperationFailed, ex.Message); }
+            catch (UnauthorizedAccessException ex) { return PlatformResult<string>.Fail(PlatformErrorKind.OperationFailed, ex.Message); }
         }
-        catch (IOException ex) { return PlatformResult<string>.Fail(PlatformErrorKind.OperationFailed, ex.Message); }
-        catch (UnauthorizedAccessException ex) { return PlatformResult<string>.Fail(PlatformErrorKind.OperationFailed, ex.Message); }
     }
 
     internal void ObserveQueryCapture(Action<bool> observer)
@@ -174,6 +178,7 @@ public sealed partial class FileSystemConfigStore : IConfigStore
         string currentSha;
         try
         {
+            ManagedFileReplacement.RecoverFile(_paths.ConfigFile);
             if (!File.Exists(_paths.ConfigFile))
             {
                 return PlatformResult.Fail(
@@ -365,6 +370,7 @@ public sealed partial class FileSystemConfigStore : IConfigStore
 
     private static string ReadManagedText(string path, bool preserveNameListBytes = false)
     {
+        ManagedFileReplacement.RecoverFile(path);
         _ = ManagedFilePermissions.ReadTrustedFileAccess(path);
         using var stream = File.OpenRead(path);
         if (stream.Length > 2L * IpcSerializer.MaxBytes)
@@ -522,6 +528,7 @@ public sealed partial class FileSystemConfigStore : IConfigStore
         try
         {
             ManagedFilePermissions.EnsureRoot(_paths.BaseDir);
+            ManagedFileReplacement.RecoverFile(confined);
             ManagedFilePermissions.EnsurePrivateDirectory(_paths.BackupsDir);
             var original = ManagedFilePublication.ReadFile(confined, trusted: true);
             basis ??= new(ManagedPublicationId.New(), original?.Hash);
@@ -545,16 +552,17 @@ public sealed partial class FileSystemConfigStore : IConfigStore
             if (!ManagedFilePublication.SameHash(incumbent?.Hash, original?.Hash) ||
                 (original is not null && incumbent is not null && !ManagedFilePermissions.SameFileAccess(original.Security, incumbent.Security)))
                 return PlatformResult.Fail(PlatformErrorKind.Conflict, "The managed file changed before publication. Reload before saving.");
+            var candidateHash = Convert.ToHexString(SHA256.HashData(content));
             try
             {
-                _publish(temp, confined, backup);
+                if (_publish is not null) _publish(temp, confined, backup);
+                else ManagedFileReplacement.Publish(temp, confined, backup, original, candidateHash, stagedAccess);
             }
             catch (IOException) when (!ManagedFilePublication.SameHash(ManagedFilePublication.Fingerprint(confined), basis.PreviousHash))
             {
                 return PlatformResult.Fail(PlatformErrorKind.Conflict, "The managed file was created, removed, or changed during publication. Reload before saving.");
             }
             ownedTemp = null;
-            var candidateHash = Convert.ToHexString(SHA256.HashData(content));
             if (backup is not null)
             {
                 var archived = ManagedFilePublication.CheckArchive(confined, backup, basis.PreviousHash, candidateHash, mustExist: true);
@@ -565,6 +573,10 @@ public sealed partial class FileSystemConfigStore : IConfigStore
                 !ManagedFilePermissions.SameFileAccess(stagedAccess, published.Security))
                 return PlatformResult.Fail(PlatformErrorKind.Conflict, "The managed file changed again before the write could be acknowledged.");
             return PlatformResult.Ok();
+        }
+        catch (ManagedFileConflict ex)
+        {
+            return PlatformResult.Fail(PlatformErrorKind.Conflict, ex.Message);
         }
         catch (IOException ex)
         {
@@ -578,7 +590,7 @@ public sealed partial class FileSystemConfigStore : IConfigStore
         {
             if (ownedTemp is not null)
             {
-                try { File.Delete(ownedTemp); }
+                try { if (!ManagedFileReplacement.HasReceipt(ownedTemp)) File.Delete(ownedTemp); }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
@@ -593,12 +605,6 @@ public sealed partial class FileSystemConfigStore : IConfigStore
             if (!Uri.IsHexDigit(c)) return false;
         }
         return true;
-    }
-
-    private static void PublishFile(string temp, string destination, string? backup)
-    {
-        if (backup is null) File.Move(temp, destination, overwrite: false);
-        else File.Replace(temp, destination, backup);
     }
 
 }

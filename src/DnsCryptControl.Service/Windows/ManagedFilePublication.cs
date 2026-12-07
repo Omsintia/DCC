@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
+using DnsCryptControl.Core.Security;
 using DnsCryptControl.Platform;
 using DnsCryptControl.Service.State;
 using Microsoft.Win32.SafeHandles;
@@ -47,8 +48,8 @@ internal static partial class ManagedFilePublication
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    // ReplaceFile atomically identifies the actual displaced file, including a competing rename
-    // after the last check. A successful OS call alone cannot acknowledge a content-CAS write.
+    // The archive identifies the actual displaced file. A successful OS call alone cannot
+    // acknowledge a content-CAS write.
     internal static PlatformResult CheckArchive(string live, string archive, string? expected, string candidate, bool mustExist)
     {
         var displaced = ReadFile(archive, trusted: false);
@@ -156,15 +157,17 @@ internal static partial class ManagedFilePublication
         }
     }
 
-    internal static bool TryRemoveMatchingFile(string path, string expectedHash, FileSecurity? expectedAccess = null)
+    internal static bool TryRemoveMatchingFile(string path, string expectedHash, FileSecurity? expectedAccess = null,
+        WindowsFileIdentity? expectedIdentity = null)
     {
         // Deny write and delete sharing while verifying the same object that will be removed.
         ManagedTransactionStorage.CheckPath(path);
-        using var handle = OpenForDelete(path, 0x80000000 | 0x00010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        using var handle = OpenForDelete(ExtendedLocalPath(path), 0x80000000 | 0x00010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
         if (handle.IsInvalid) return false;
         using var stream = new FileStream(handle, FileAccess.Read);
         var access = ManagedFilePermissions.ReadTrustedFileAccess(stream, path);
-        if ((expectedAccess is not null && !ManagedFilePermissions.SameFileAccess(access, expectedAccess)) ||
+        if ((expectedIdentity is { } identity && WindowsFileIdentity.VerifyLocalFile(handle, path) != identity) ||
+            (expectedAccess is not null && !ManagedFilePermissions.SameFileAccess(access, expectedAccess)) ||
             stream.Length > ManagedTransactionStorage.MaxFileBytes ||
             !SameHash(Convert.ToHexString(SHA256.HashData(stream)), expectedHash))
             return false;
@@ -172,11 +175,19 @@ internal static partial class ManagedFilePublication
         return DeleteByHandle(handle, 4, ref delete, 1);
     }
 
+    internal static string ExtendedLocalPath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (full.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new IOException("A fixed local path is required for managed publication.");
+        return @"\\?\" + full;
+    }
+
     private static PlatformResult Conflict(string message) => PlatformResult.Fail(PlatformErrorKind.Conflict, message);
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial SafeFileHandle OpenForDelete(string path, uint access, uint sharing, IntPtr security, uint disposition, uint flags, IntPtr template);
+    internal static partial SafeFileHandle OpenForDelete(string path, uint access, uint sharing, IntPtr security, uint disposition, uint flags, IntPtr template);
 
     [LibraryImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
