@@ -117,14 +117,38 @@ public sealed class ManagedFilePublicationTests : IDisposable
                 $"Before: {original.GetSecurityDescriptorSddlForm(ManagedFilePermissions.PublicationSections)}\n" +
                 $"After: {actual.GetSecurityDescriptorSddlForm(ManagedFilePermissions.PublicationSections)}");
         }
+        string? replacementObservation = null;
         var store = Store((temp, path, backup) =>
         {
-            Assert.Equal(before, Permissions(new FileInfo(temp)));
+            var stagedPermissions = Permissions(new FileInfo(temp));
+            Assert.Equal(before, stagedPermissions);
+            var staged = ManagedFilePermissions.ReadTrustedFileAccess(temp);
+            var stagedBytes = File.ReadAllBytes(temp);
             File.Replace(temp, path, backup);
+
+            var live = new FileInfo(path);
+            if (!live.Exists)
+            {
+                replacementObservation = "File.Replace returned without a published file.";
+                return;
+            }
+
+            var observed = ManagedFilePermissions.ReadTrustedFileAccess(path);
+            var observedPermissions = Permissions(live);
+            var expectedDescriptor = new RawSecurityDescriptor(staged.GetSecurityDescriptorBinaryForm(), 0);
+            var actualDescriptor = new RawSecurityDescriptor(observed.GetSecurityDescriptorBinaryForm(), 0);
+            replacementObservation =
+                $"Bytes match: {stagedBytes.AsSpan().SequenceEqual(File.ReadAllBytes(path))}; " +
+                $"owner matches: {Equals(expectedDescriptor.Owner, actualDescriptor.Owner)}; " +
+                $"primary group matches: {Equals(expectedDescriptor.Group, actualDescriptor.Group)}; " +
+                $"control flags: {expectedDescriptor.ControlFlags} -> {actualDescriptor.ControlFlags}; " +
+                $"ordered DACL matches: {stagedPermissions.OrderedAces == observedPermissions.OrderedAces}; " +
+                $"protection matches: {stagedPermissions.Protected == observedPermissions.Protected}; " +
+                $"DACL revision: {expectedDescriptor.DiscretionaryAcl?.Revision} -> {actualDescriptor.DiscretionaryAcl?.Revision}.";
         });
 
         var result = store.WriteConfigIfBaseMatches("max_clients = 2", Hash("max_clients = 1"));
-        Assert.True(result.Success, result.Message);
+        Assert.True(result.Success, $"{result.Message} Replacement observation: {replacementObservation ?? "callback was not reached"}");
         var published = ManagedFilePermissions.ReadTrustedFileAccess(_paths.ConfigFile);
         Assert.True(ManagedFilePermissions.SameFileAccess(original, published),
             $"Before: {original.GetSecurityDescriptorSddlForm(ManagedFilePermissions.PublicationSections)}\n" +
