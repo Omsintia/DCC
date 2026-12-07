@@ -214,17 +214,31 @@ public class ProtectionOrchestratorTests
             using var watcher = new NetworkChangeWatcher(rig.Adapters, intent, NullLogger<NetworkChangeWatcher>.Instance,
                 SystemDebounceTimer.Create, registerNativeWatches: false);
             using var requested = new ManualResetEventSlim();
+            bool watcherRequestedTransition = false;
             Task? lateTick = null;
             rig.Writer.ClearIntent = () =>
             {
+                Assert.True(Monitor.IsEntered(rig.Adapters.ProtectionTransitionLock));
                 rig.Adapters.OnTransitionRequested = requested.Set;
-                lateTick = Task.Run(watcher.PerformReassert);
-                Assert.True(requested.Wait(TimeSpan.FromSeconds(5)), "Watcher did not reach the transition boundary");
+                // Disable holds the transition lock while it waits for the watcher to request it.
+                // Give that watcher a dedicated worker so pool traffic cannot prevent the handshake.
+                lateTick = Task.Factory.StartNew(watcher.PerformReassert, CancellationToken.None,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                watcherRequestedTransition = requested.Wait(TimeSpan.FromSeconds(5));
                 return writer.DisableProtection();
             };
-            Assert.True(rig.Build().DisableProtection().Success);
+            try
+            {
+                Assert.True(rig.Build().DisableProtection().Success);
+            }
+            finally
+            {
+                // The transition lock is released even when the disable assertion fails.
+                if (lateTick is not null)
+                    await lateTick.WaitAsync(TimeSpan.FromSeconds(5));
+            }
             Assert.NotNull(lateTick);
-            await lateTick.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(watcherRequestedTransition, "Watcher did not reach the transition boundary");
             Assert.False(intent.Load().ProtectionEnabled);
             Assert.DoesNotContain(nameof(IDnsAdapterConfigurator.ReassertLoopback), rig.Adapters.Calls);
         }
