@@ -153,7 +153,9 @@ public sealed class ManagedFilePublicationTests : IDisposable
         });
 
         var result = store.WriteConfigIfBaseMatches("max_clients = 2", Hash("max_clients = 1"));
-        Assert.True(result.Success, $"{result.Message} Replacement observation: {replacementObservation ?? "callback was not reached"}");
+        var nativeObservation = ObserveNativeStaging();
+        Assert.True(result.Success, $"{result.Message} Replacement observation: {replacementObservation ?? "callback was not reached"} " +
+            $"Native staging observation: {nativeObservation}");
         var published = ManagedFilePermissions.ReadTrustedFileAccess(_paths.ConfigFile);
         Assert.True(ManagedFilePermissions.SameFileAccess(original, published),
             $"Before: {original.GetSecurityDescriptorSddlForm(ManagedFilePermissions.PublicationSections)}\n" +
@@ -217,6 +219,51 @@ public sealed class ManagedFilePublicationTests : IDisposable
             entries.Add(description);
         }
         return $"{acl.BinaryLength} bytes; {string.Join(", ", entries)}";
+    }
+
+    private string ObserveNativeStaging()
+    {
+        // Use the same parent and private archive as the application-backed replacement above.
+        var live = Path.Combine(_paths.BaseDir, "native-staging-live.txt");
+        var draft = Path.Combine(_paths.BaseDir, "native-staging-draft.tmp");
+        var backup = Path.Combine(_paths.BackupsDir, "native-staging-original.bak");
+        byte[] previousBytes = Encoding.UTF8.GetBytes("native staging original");
+        byte[] candidateBytes = Encoding.UTF8.GetBytes("native staging candidate");
+        try
+        {
+            ManagedFilePermissions.EnsurePrivateDirectory(_paths.BackupsDir);
+            File.WriteAllBytes(live, previousBytes);
+            var before = ManagedFilePermissions.ReadTrustedFileAccess(live);
+            FileSecurity staged;
+            using (var stream = ManagedFilePermissions.CreatePublicationFile(draft, original: null))
+            {
+                staged = ManagedFilePermissions.ReadTrustedFileAccess(stream, draft);
+                stream.Write(candidateBytes);
+                stream.Flush(flushToDisk: true);
+            }
+
+            var beforeDescriptor = new RawSecurityDescriptor(before.GetSecurityDescriptorBinaryForm(), 0);
+            var stagedDescriptor = new RawSecurityDescriptor(staged.GetSecurityDescriptorBinaryForm(), 0);
+            var flags = $"original flags: {beforeDescriptor.ControlFlags}; staged flags: {stagedDescriptor.ControlFlags}";
+            if (!ManagedFilePermissions.SameFileAccess(before, staged))
+                return $"staged access matches: False; {flags}; replacement skipped.";
+
+            File.Replace(draft, live, backup);
+            var published = ManagedFilePermissions.ReadTrustedFileAccess(live);
+            var publishedDescriptor = new RawSecurityDescriptor(published.GetSecurityDescriptorBinaryForm(), 0);
+            var principals = new Dictionary<SecurityIdentifier, int>();
+            var encodings = new Dictionary<string, int>(StringComparer.Ordinal);
+            var stagedAces = DescribeAces(stagedDescriptor.DiscretionaryAcl, principals, encodings);
+            var publishedAces = DescribeAces(publishedDescriptor.DiscretionaryAcl, principals, encodings);
+            return $"staged access matches: True; published access matches: {ManagedFilePermissions.SameFileAccess(staged, published)}; " +
+                $"candidate bytes match: {candidateBytes.AsSpan().SequenceEqual(File.ReadAllBytes(live))}; " +
+                $"displaced bytes match: {previousBytes.AsSpan().SequenceEqual(File.ReadAllBytes(backup))}; " +
+                $"{flags}; published flags: {publishedDescriptor.ControlFlags}; [{stagedAces}] -> [{publishedAces}].";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"{ex.GetType().Name} (0x{ex.HResult:X8}).";
+        }
     }
 
     [Fact]
