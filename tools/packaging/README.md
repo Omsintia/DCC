@@ -16,7 +16,7 @@ Go 1.27.4 toolchain for Windows amd64.
 dotnet tool restore                        # WiX v5.0.2, pinned in .config/dotnet-tools.json
 dotnet wix extension add -g WixToolset.Util.wixext/5.0.2
 dotnet wix extension add -g WixToolset.UI.wixext/5.0.2
-pwsh tools/packaging/build-package.ps1 -Version 1.4.0
+pwsh tools/packaging/build-package.ps1 -Version 1.4.1
 # tools/packaging/dist/ contains the MSI, public certificate, and SHA256SUMS.
 ```
 
@@ -68,7 +68,7 @@ protection changes firewall and adapter DNS settings.
 5. Confirm: DNS resolves; **zero** `DnsCryptControl KillSwitch*` rules; `DnsCryptControlHelper` +
    `dnscrypt-proxy` services gone; `%ProgramData%\DnsCryptControl` purged; cert removed from the machine
    stores; `%ProgramFiles%\DnsCryptControl` gone.
-6. Install public v1.3.0, enable protection, and save a custom rule. Upgrade through the normal v1.4.0 installer. Verify the new helper and UI, active rule, saved DNS settings, and working protected DNS.
+6. Install public v1.3.0, enable protection, and save a custom rule. Upgrade through the normal v1.4.1 installer. Verify the new helper and UI, active rule, saved DNS settings, and working protected DNS.
 7. Verify separately that a rejected runtime preflight rolls back to the previous installation, with the previous profile and protected DNS restored.
 
 ## SmartScreen

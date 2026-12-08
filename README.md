@@ -108,7 +108,7 @@ SmartScreen warning when you open the downloaded MSI. Setup requires
 administrator approval and installs the helper service and release certificate
 for the whole machine.
 
-To upgrade from v1.3.0, run the new MSI over the existing installation. On a
+To upgrade from v1.3.0 or v1.4.0, run the new MSI over the existing installation. On a
 fresh install, the MSI requires the `dnscrypt-proxy` service name to be available.
 Open **DnsCryptControl** from Start as a standard user and turn on the main
 switch to enable protection.
@@ -130,7 +130,7 @@ Packaging (signed release build + MSI) lives under `tools/`:
 
 ```powershell
 tools/signing/new-signing-cert.ps1     # one-time: create a local signing cert
-tools/packaging/build-package.ps1 -Version 1.4.0
+tools/packaging/build-package.ps1 -Version 1.4.1
 ```
 
 See the [packaging guide](tools/packaging/README.md#build-a-release-msi) for
