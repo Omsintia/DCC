@@ -48,6 +48,9 @@ public class IpcPipeClientOwnerCheckTests
                     if (requestJson is null) continue;
                     var responseJson = dispatcher.Dispatch(requestJson);
                     await IpcFraming.WriteFrameAsync(server, responseJson, ct);
+                    // Same reason as IpcPipeServer.DrainToClientAsync: Disconnect() discards any bytes
+                    // the client has not read yet, so wait until the response has been consumed.
+                    if (OperatingSystem.IsWindows()) server.WaitForPipeDrain();
                 }
                 catch (OperationCanceledException)
                 {
