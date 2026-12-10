@@ -46,4 +46,7 @@ public enum ProtectionStatusView
     /// pass) and never claims "leak detected" (that is <see cref="PartiallyProtected"/>, set only when
     /// diagnostics DID run and the leak/resolve check genuinely failed).</summary>
     DiagnosticsUnavailable,
+    EasyCryptChecking,
+    EasyCryptPaused,
+    EasyCryptClassic,
 }

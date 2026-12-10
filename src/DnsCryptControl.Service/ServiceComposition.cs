@@ -44,7 +44,8 @@ internal static class ServiceComposition
         var proxyExe = paths.ProxyExeFile;
 
         services.AddSingleton(paths);
-        services.AddSingleton<IConfigStore>(new FileSystemConfigStore(paths));
+        var configStore = new FileSystemConfigStore(paths);
+        services.AddSingleton<IConfigStore>(configStore);
 
         // Proxy controller is exposed ONLY through the integrity-gating decorator so the verified-binary
         // state dominates every launch. The real controller is constructed INSIDE the decorator factory and
@@ -56,7 +57,9 @@ internal static class ServiceComposition
                 new WindowsProxyServiceController(proxyExe),
                 sp.GetRequiredService<BinaryIntegrityGate>(),
                 sp.GetRequiredService<IConfigStore>(),
-                sp.GetRequiredService<ILogger<IntegrityGatedProxyServiceController>>()));
+                sp.GetRequiredService<ILogger<IntegrityGatedProxyServiceController>>(),
+                configStore.LaunchWithNameListRecovery,
+                configStore.WithRecordedStop));
 
         services.AddSingleton(new SignerAllowList(AllowedSignerThumbprints));
         services.AddSingleton<ICallerVerifier>(sp =>
@@ -116,7 +119,8 @@ internal static class ServiceComposition
             new BinaryVerifyInstaller(
                 paths,
                 sp.GetRequiredService<IProxyServiceController>(),
-                sp.GetRequiredService<InstalledBinaryRecordStore>()));
+                sp.GetRequiredService<InstalledBinaryRecordStore>(),
+                configStore.WithOfficialProxyUpgrade));
         services.AddSingleton(sp =>
             new BinaryIntegrityGate(paths, sp.GetRequiredService<InstalledBinaryRecordStore>()));
 
@@ -132,13 +136,34 @@ internal static class ServiceComposition
         // trust-boundary enforcement over the SHARED ProtectionStateStore singleton (the UI's
         // mirrored check is UX only and never replaces it).
         services.AddSingleton<IConfigWritePolicy, ProtectionAwareConfigWritePolicy>();
+        services.AddSingleton(new EasyCryptLiveStatus(paths));
+        services.AddSingleton(sp => new EasyCryptRouteProbe(paths, sp.GetRequiredService<BinaryIntegrityGate>(),
+            configStore.EnsureDefaultSourceCaches));
+        services.AddSingleton(sp =>
+        {
+            var intent = sp.GetRequiredService<ProtectionStateStore>();
+            var readiness = new ProxyApplyReadiness(paths);
+            return new FileSystemConfigStore.ApplyCoordinator(configStore,
+                sp.GetRequiredService<IProxyServiceController>(), sp.GetRequiredService<IConfigWritePolicy>(),
+                () => intent.TryLoad(out var state) ? state.ProtectionEnabled : null, readiness.Check,
+                sp.GetRequiredService<EasyCryptLiveStatus>().Read,
+                () => sp.GetRequiredService<IDiagnosticsProbe>().VerifyUpstreamResolution() is { Success: true, Value.Resolved: true });
+        });
+        services.AddSingleton<IConfigApplyCoordinator>(sp => sp.GetRequiredService<FileSystemConfigStore.ApplyCoordinator>());
+        services.AddSingleton<IPostQuantumChecker>(sp => new PostQuantum.PostQuantumChecker(paths,
+            sp.GetRequiredService<ProtectionStateStore>(), sp.GetRequiredService<IFirewallRuleStore>()));
 
         // v1.3.0 per-app attribution: ONE watcher instance wears three hats — the concrete
         // singleton, the IDnsAttributionSource the GetDnsAttributions handler reads (which is
         // also the demand signal that starts its ETW session), and a hosted service registered
         // ONLY so host shutdown tears the ETW session down deterministically (StartAsync is a
-        // no-op; capture is demand-gated by the UI's polls, never boot-started).
-        services.AddSingleton<DnsAttributionWatcher>();
+        // no-op). Both enabled query logging and UI demand are required to start capture.
+        services.AddSingleton(sp =>
+        {
+            var watcher = new DnsAttributionWatcher(sp.GetRequiredService<ILogger<DnsAttributionWatcher>>());
+            configStore.ObserveQueryCapture(watcher.SetCaptureEnabled);
+            return watcher;
+        });
         services.AddSingleton<IDnsAttributionSource>(sp => sp.GetRequiredService<DnsAttributionWatcher>());
         services.AddHostedService(sp => sp.GetRequiredService<DnsAttributionWatcher>());
 
@@ -155,7 +180,11 @@ internal static class ServiceComposition
             sp.GetRequiredService<IBinaryVerifyInstaller>(),
             sp.GetRequiredService<IProtectionOrchestrator>(),
             sp.GetRequiredService<IConfigWritePolicy>(),
-            sp.GetRequiredService<IDnsAttributionSource>())));
+            sp.GetRequiredService<IDnsAttributionSource>(),
+            sp.GetRequiredService<IConfigApplyCoordinator>(),
+            sp.GetRequiredService<IPostQuantumChecker>(),
+            sp.GetRequiredService<EasyCryptRouteProbe>().Probe,
+            sp.GetRequiredService<EasyCryptLiveStatus>().Read)));
 
         services.AddSingleton(sp => new IpcPipeServer(
             sp.GetRequiredService<CommandDispatcher>(),
@@ -172,7 +201,8 @@ internal static class ServiceComposition
             sp.GetRequiredService<ILeakMitigationPolicy>(),
             sp.GetRequiredService<IProxyServiceController>(),
             sp.GetRequiredService<IConfigStore>(),
-            sp.GetRequiredService<ILogger<BootReconciler>>()));
+            sp.GetRequiredService<ILogger<BootReconciler>>(),
+            sp.GetRequiredService<FileSystemConfigStore.ApplyCoordinator>().ReconcileAtStartup));
 
         services.AddHostedService<PipeServerWorker>();
         // Sticky-DNS watcher — registered ONCE (it uses a static [UnmanagedCallersOnly] callback slot).

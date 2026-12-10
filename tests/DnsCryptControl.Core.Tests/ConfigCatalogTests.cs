@@ -28,6 +28,17 @@ public class ConfigCatalogTests
     }
 
     [Fact]
+    public void Connectivity_defaults_describe_the_omitted_value_and_the_example_separately()
+    {
+        var bootstrap = ConfigCatalog.Find("bootstrap_resolvers")!;
+        Assert.Equal("['8.8.8.8:53']", bootstrap.DefaultDisplay);
+        Assert.Contains("1.1.1.1:53", bootstrap.Doc);
+        var probe = ConfigCatalog.Find("netprobe_address")!;
+        Assert.Contains("8.8.8.8:53", probe.DefaultDisplay);
+        Assert.Contains("bootstrap", probe.Doc, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Find_isCaseSensitiveAndExact()
     {
         Assert.Null(ConfigCatalog.Find("Max_Clients"));

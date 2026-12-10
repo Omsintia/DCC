@@ -47,6 +47,10 @@ public sealed class CommandDispatcher
             return IpcSerializer.SerializePayload(
                 Result.Fail(IpcErrorCode.Unsupported, $"Unsupported command '{(int)request.Command}'."));
 
+        // Measure the actual frame, including outer JSON escaping and whitespace.
+        if (request.Command == IpcCommandType.ApplyConfig && IpcSerializer.IsConfigRequestTooLarge(requestJson))
+            return IpcSerializer.SerializePayload(Result.Fail(IpcErrorCode.ValidationFailed, "Configuration exceeds the 1 MiB request limit."));
+
         try
         {
             return handler.Handle(request);

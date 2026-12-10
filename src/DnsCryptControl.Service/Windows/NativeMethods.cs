@@ -42,7 +42,8 @@ internal static partial class NativeMethods
 
     // ---- wintrust ----
     [LibraryImport("wintrust.dll", SetLastError = false)]
-    private static partial int WinVerifyTrust(nint hwnd, ref Guid action, nint data);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int WinVerifyTrust(nint hwnd, in Guid action, ref WINTRUST_DATA data);
 
     // ERROR_INSUFFICIENT_BUFFER (122): the path buffer was too small; regrow and retry.
     private const int ERROR_INSUFFICIENT_BUFFER = 122;
@@ -92,7 +93,13 @@ internal static partial class NativeMethods
 
     /// <summary>True if the file has a valid Authenticode signature (WinVerifyTrust ==
     /// ERROR_SUCCESS). Validity ONLY — signer identity is extracted separately.</summary>
-    public static bool VerifyAuthenticode(string imagePath)
+    public static bool VerifyAuthenticode(string imagePath) =>
+        VerifyAuthenticode(imagePath, static (ref WINTRUST_DATA data) =>
+            WinVerifyTrust(nint.Zero, in WINTRUST_ACTION_GENERIC_VERIFY_V2, ref data));
+
+    internal delegate int TrustProvider(ref WINTRUST_DATA data);
+
+    internal static unsafe bool VerifyAuthenticode(string imagePath, TrustProvider provider)
     {
         if (string.IsNullOrEmpty(imagePath)) return false;
 
@@ -103,46 +110,33 @@ internal static partial class NativeMethods
         const uint WTD_STATEACTION_CLOSE = 2;
         const uint WTD_SAFER_FLAG = 0x100;
 
-        var fileInfo = new WINTRUST_FILE_INFO
+        fixed (char* path = imagePath)
         {
-            cbStruct = (uint)Marshal.SizeOf<WINTRUST_FILE_INFO>(),
-            pcwszFilePath = imagePath,
-            hFile = nint.Zero,
-            pgKnownSubject = nint.Zero,
-        };
-        var fileInfoPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WINTRUST_FILE_INFO>());
-        var dataPtr = nint.Zero;
-        try
-        {
-            Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+            var fileInfo = new WINTRUST_FILE_INFO
+            {
+                cbStruct = (uint)sizeof(WINTRUST_FILE_INFO),
+                pcwszFilePath = (nint)path,
+            };
             var data = new WINTRUST_DATA
             {
-                cbStruct = (uint)Marshal.SizeOf<WINTRUST_DATA>(),
+                cbStruct = (uint)sizeof(WINTRUST_DATA),
                 dwUIChoice = WTD_UI_NONE,
                 fdwRevocationChecks = WTD_REVOKE_NONE,
                 dwUnionChoice = WTD_CHOICE_FILE,
-                pFile = fileInfoPtr,
+                pFile = (nint)(&fileInfo),
                 dwStateAction = WTD_STATEACTION_VERIFY,
                 dwProvFlags = WTD_SAFER_FLAG,
             };
-            dataPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WINTRUST_DATA>());
-            Marshal.StructureToPtr(data, dataPtr, false);
-
-            var action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-            var result = WinVerifyTrust(nint.Zero, ref action, dataPtr);
-
-            // Always close the WinVerifyTrust state, regardless of the verify result,
-            // to free internal provider state (WINTRUST_DATA.hWVTStateData).
-            data.dwStateAction = WTD_STATEACTION_CLOSE;
-            Marshal.StructureToPtr(data, dataPtr, true);
-            WinVerifyTrust(nint.Zero, ref action, dataPtr);
-
-            return result == 0; // ERROR_SUCCESS
-        }
-        finally
-        {
-            if (dataPtr != nint.Zero) Marshal.FreeHGlobal(dataPtr);
-            Marshal.FreeHGlobal(fileInfoPtr);
+            try
+            {
+                return provider(ref data) == 0;
+            }
+            finally
+            {
+                // WinTrust writes its provider handle into this same structure, including on failure.
+                data.dwStateAction = WTD_STATEACTION_CLOSE;
+                provider(ref data);
+            }
         }
     }
 
@@ -160,8 +154,12 @@ internal static partial class NativeMethods
     {
         try
         {
-            using var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(imagePath));
-            return cert.Thumbprint;
+            // X509CertificateLoader accepts certificate data. This pinned input is a PE whose
+            // embedded signer identity is read only after WinVerifyTrust succeeds.
+#pragma warning disable SYSLIB0057
+            using var cert = X509Certificate.CreateFromSignedFile(imagePath);
+#pragma warning restore SYSLIB0057
+            return cert.GetCertHashString();
         }
         catch (System.Security.Cryptography.CryptographicException) { return null; }
         catch (ArgumentException) { return null; }
@@ -171,13 +169,13 @@ internal static partial class NativeMethods
     private struct WINTRUST_FILE_INFO
     {
         public uint cbStruct;
-        [MarshalAs(UnmanagedType.LPWStr)] public string pcwszFilePath;
+        public nint pcwszFilePath;
         public nint hFile;
         public nint pgKnownSubject;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct WINTRUST_DATA
+    internal struct WINTRUST_DATA
     {
         public uint cbStruct;
         public nint pPolicyCallbackData;

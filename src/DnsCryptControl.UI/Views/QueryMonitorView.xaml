@@ -95,7 +95,7 @@
                 <TextBlock TextWrapping="Wrap"
                            Text="Query logging records EVERY domain your device looks up — effectively your browsing history." />
                 <TextBlock TextWrapping="Wrap" Margin="0,8,0,0"
-                           Text="Entries are stored only in this app's memory and shredded from disk after each read, in a per-user location no other account can read. Nothing is sent anywhere. Turn this off (Stop &amp; clear) when you are done." />
+                           Text="The proxy writes a per-user log while capture is on. The app reads and clears that file and keeps the captured entries in memory. Use Stop &amp; clear and check for any warning before closing." />
                 <TextBlock TextWrapping="Wrap" Margin="0,8,0,0"
                            Text="While logging is on, the app also matches queries to the local process that made them (best-effort, in memory only, never written to disk)." />
                 <TextBlock TextWrapping="Wrap" Margin="0,8,0,0" FontFamily="Consolas" FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
@@ -112,7 +112,7 @@
         </Grid.RowDefinitions>
 
         <!-- Config-write error (fresh RMW failed / rejected). -->
-        <ui:InfoBar Grid.Row="0" Title="Couldn't apply logging change" Severity="Error"
+        <ui:InfoBar Grid.Row="0" Title="Query logging needs attention" Severity="Warning"
                     IsOpen="True" IsClosable="False" Margin="0,0,0,8"
                     Message="{Binding ConfigError}"
                     Visibility="{Binding ConfigError, Converter={StaticResource NullToVisibility}}">
@@ -129,7 +129,11 @@
                 <TextBlock TextWrapping="Wrap" Margin="0,4,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                            Text="See DNS lookups as they happen — resolved, blocked, cloaked or synthesized — to confirm your filters are working. Query logging is OFF by default because the stream is your browsing history." />
                 <ui:Button Content="Turn on logging…" Appearance="Primary" Margin="0,12,0,0"
-                           HorizontalAlignment="Left" Click="Enable_Click" />
+                           HorizontalAlignment="Left" Click="Enable_Click"
+                           Visibility="{Binding CaptureNeedsAttention, Converter={StaticResource InverseBoolToVisibility}}" />
+                <ui:Button Content="Retry Stop &amp; clear" AutomationProperties.AutomationId="QueryMonitorRetryCleanup"
+                           Margin="0,12,0,0" HorizontalAlignment="Left" Click="StopClear_Click"
+                           Visibility="{Binding CanRetryStop, Converter={StaticResource BoolToVisibility}}" />
             </StackPanel>
         </Border>
 
@@ -150,11 +154,9 @@
                 </ui:InfoBar.Style>
             </ui:InfoBar>
 
-            <!-- FIX view LOW-1: surface the previously-dead HadReadError signal. Toggles per tick (that is
-                 fine — it reflects the last drain): shown when the last poll couldn't fully read the log. -->
             <ui:InfoBar Grid.Row="1" Title="Some entries couldn't be read" Severity="Warning"
                         IsOpen="True" IsClosable="False" Margin="0,0,0,8"
-                        Message="Some entries couldn't be read on the last check (a burst may be missing)."
+                        Message="The totals and domain rankings may be incomplete. Clear view to start counting again."
                         Visibility="{Binding HadReadError, Converter={StaticResource BoolToVisibility}}">
                 <ui:InfoBar.Style>
                     <Style TargetType="ui:InfoBar" BasedOn="{StaticResource {x:Type ui:InfoBar}}" />

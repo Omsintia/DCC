@@ -14,6 +14,20 @@
         <converters:InverseBooleanConverter x:Key="InverseBool" />
         <BooleanToVisibilityConverter x:Key="BoolToVisibility" />
 
+        <ui:ContentDialog x:Key="PqCheckDialog" Title="Check post-quantum certificates?"
+                          PrimaryButtonText="Check certificates" CloseButtonText="Cancel" DefaultButton="Close">
+            <StackPanel>
+                <TextBlock Text="{Binding Disclosure}" TextWrapping="Wrap" />
+                <CheckBox Margin="0,12,0,0" Content="Remember my permission for rechecks of this pool"
+                          IsChecked="{Binding RememberPoolRecheck, Mode=TwoWay}"
+                          Visibility="{Binding IsPool, Converter={StaticResource BoolToVisibility}}" />
+            </StackPanel>
+        </ui:ContentDialog>
+        <ui:ContentDialog x:Key="PqPickDialog" Title="Choose post-quantum servers"
+                          PrimaryButtonText="Use only post-quantum servers" CloseButtonText="Cancel" DefaultButton="Close">
+            <TextBlock Text="{Binding PostQuantumProposalSummary}" TextWrapping="Wrap" />
+        </ui:ContentDialog>
+
         <!-- The "Test all latencies" consent dialog (P5c-U1 / vm-F1). Its Primary/Close button
              texts are pinned UI strings — the VM automation kit anchors on them. Shown from the
              code-behind when PendingConsentRequest becomes non-null; routed to ConfirmTestAllAsync
@@ -291,6 +305,8 @@
                 <StackPanel Grid.Column="0">
                 <WrapPanel Orientation="Horizontal" Margin="0,0,0,4">
                     <CheckBox Content="DNSCrypt" IsChecked="{Binding FilterDnsCrypt}" AutomationProperties.AutomationId="FilterDnsCryptCheck" Margin="0,0,10,0" />
+                    <CheckBox Content="Post-quantum only" IsChecked="{Binding FilterPostQuantum}" Margin="0,0,10,0"
+                              ToolTip="Show DNSCrypt servers whose last certificate check selected post-quantum key exchange." />
                     <CheckBox Content="DoH" IsChecked="{Binding FilterDoh}" AutomationProperties.AutomationId="FilterDohCheck" Margin="0,0,10,0"
                               ToolTip="Shows servers that support DoH. Most public resolvers support BOTH DoH and DNSCrypt, so this list stays large — switch the match mode below to 'only' to see servers that are DoH-only." />
                     <CheckBox Content="ODoH" IsChecked="{Binding FilterOdoh}" AutomationProperties.AutomationId="FilterOdohCheck" Margin="0,0,10,0"
@@ -335,6 +351,20 @@
                                     Padding="4,2"
                                     HorizontalAlignment="Left"
                                     Margin="0,2,0,0" />
+                <WrapPanel Margin="0,7,0,0">
+                    <ui:Button Content="Check post-quantum" Click="CheckPostQuantum_Click" Margin="0,0,6,4"
+                               IsEnabled="{Binding CanCheckPostQuantum}"
+                               ToolTip="Check the DNSCrypt servers in the filtered list." />
+                    <ui:Button Content="Check current pool" Click="CheckPoolPostQuantum_Click" Margin="0,0,6,4"
+                               IsEnabled="{Binding CanCheckPostQuantum}"
+                               Visibility="{Binding CanCheckPostQuantumPool, Converter={StaticResource BoolToVisibility}}" />
+                    <ui:Button Content="Use post-quantum servers" Click="DiscoverPostQuantum_Click" Margin="0,0,0,4"
+                               Visibility="{Binding CanDiscoverPostQuantum, Converter={StaticResource BoolToVisibility}}" />
+                </WrapPanel>
+                <TextBlock Text="{Binding PostQuantumSetupExplanation}" TextWrapping="Wrap"
+                           Visibility="{Binding PostQuantumSetupExplanation, Converter={StaticResource NullToVisibility}}" />
+                <TextBlock Text="{Binding PostQuantumStatus}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"
+                           Visibility="{Binding PostQuantumStatus, Converter={StaticResource NullToVisibility}}" />
                 </StackPanel>
 
                 <!-- The four source-status rows, moved into the empty space beside the filters (compact). -->
@@ -442,6 +472,8 @@
                                 </ItemsControl>
 
                                 <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
+                                    <TextBlock Text="{Binding PostQuantumBadge}" FontSize="11" HorizontalAlignment="Right"
+                                               ToolTip="DNSCrypt certificate selection from the last check. Runtime confirmation is shown on the Dashboard." />
                                     <TextBlock Text="{Binding LatencyMs, StringFormat='{}{0} ms'}"
                                                FontWeight="Bold" HorizontalAlignment="Right"
                                                Visibility="{Binding LatencyMs, Converter={StaticResource NullToVisibility}}" />

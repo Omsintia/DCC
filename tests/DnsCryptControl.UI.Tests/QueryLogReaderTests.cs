@@ -1,21 +1,16 @@
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 using DnsCryptControl.Core.QueryLog;
 using DnsCryptControl.UI.Services;
 
 namespace DnsCryptControl.UI.Tests;
 
-/// <summary>
-/// B (Phase 5e): <see cref="QueryLogReader"/> is the Query Monitor's read-and-shred query-log reader.
-/// These are real-FS temp-file tests (the shred behaviour is inseparable from actual file state):
-/// each <see cref="QueryLogReader.Drain"/> reads all current bytes, parses them through
-/// <see cref="QueryLogParser"/>, then TRUNCATES the on-disk file to zero (IC-QM4); a missing file
-/// drains empty; a shared-write handle (how the proxy holds the file) must NOT block the read; and a
-/// non-shared exclusive lock fails closed to a read-error drain without throwing. <see cref="QueryLogReader.Purge"/>
-/// deletes the file (IC-QM5). Nothing here touches the real <c>%LOCALAPPDATA%</c> — a temp path is injected.
-/// </summary>
+/// <summary>Real-file regression tests for app-owned capture and cleanup.</summary>
 public class QueryLogReaderTests
 {
+    private const string RotationName = "query-2026-11-28T13-02-04.432.log";
+
     /// <summary>A well-formed 8-column TSV line the Core parser accepts (mirrors the VM spike format).</summary>
     private const string PassLine =
         "[2026-07-03 10:24:59]\t127.0.0.1\texample.com\tA\tPASS\t42ms\tcloudflare\t-";
@@ -43,7 +38,137 @@ public class QueryLogReaderTests
     // ---- Drain: read-and-shred --------------------------------------------------------
 
     [Fact]
-    public void Drain_reads_the_lines_then_truncates_the_file_to_zero()
+    public void Drain_completes_a_row_split_across_appends()
+    {
+        var path = NewTempPath();
+        try
+        {
+            File.WriteAllText(path, PassLine + "\n" + RejectLine[..40]);
+            var reader = new QueryLogReader(path);
+
+            Assert.Equal("example.com", Assert.Single(reader.Drain().Lines).Name);
+            Assert.Empty(reader.Drain().Lines);
+            File.AppendAllText(path, RejectLine[40..] + "\n");
+
+            var next = reader.Drain();
+            Assert.False(next.HadReadError);
+            Assert.Equal("ads.doubleclick.net", Assert.Single(next.Lines).Name);
+            Assert.Empty(reader.Drain().Lines);
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Drain_recovers_the_unread_tail_across_rotation_before_reading_the_new_file(bool compressed)
+    {
+        var path = NewTempPath();
+        try
+        {
+            File.WriteAllText(path, PassLine + "\n");
+            var reader = new QueryLogReader(path);
+            Assert.Single(reader.Drain().Lines);
+            File.AppendAllText(path, string.Concat(Enumerable.Repeat(PassLine + "\n", 504)));
+            var rotated = Path.Combine(Path.GetDirectoryName(path)!, RotationName);
+            File.Move(path, rotated);
+            if (compressed)
+                CompressRotation(rotated);
+            else
+                File.WriteAllBytes(rotated + ".gz", [0x1f, 0x8b]); // Compression has just started.
+            File.WriteAllText(path, string.Concat(Enumerable.Repeat(RejectLine + "\n", 80)));
+
+            var next = reader.Drain();
+            Assert.False(next.HadReadError);
+            Assert.Equal(584, next.Lines.Count);
+            Assert.All(next.Lines.Take(504), line => Assert.Equal("example.com", line.Name));
+            Assert.All(next.Lines.Skip(504), line => Assert.Equal("ads.doubleclick.net", line.Name));
+            if (!compressed) CompressRotation(rotated);
+            Assert.Empty(reader.Drain().Lines);
+            Assert.True(reader.Purge());
+            Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(path)!));
+        }
+        finally { CleanupDir(path); }
+    }
+
+    private static void CompressRotation(string path)
+    {
+        using (var input = File.OpenRead(path))
+        using (var output = File.Create(path + ".gz"))
+        using (var encoder = new GZipStream(output, CompressionMode.Compress))
+            input.CopyTo(encoder);
+        File.Delete(path);
+    }
+
+    [Fact]
+    public void Drain_recovers_after_polling_during_the_gap_between_active_files()
+    {
+        var path = NewTempPath();
+        try
+        {
+            File.WriteAllText(path, PassLine + "\n");
+            var reader = new QueryLogReader(path);
+            Assert.Single(reader.Drain().Lines);
+            File.AppendAllText(path, PassLine + "\n");
+            var staged = path + ".renaming";
+            File.Move(path, staged);
+
+            Assert.Equal(DrainedQueries.Empty, reader.Drain());
+
+            File.Move(staged, Path.Combine(Path.GetDirectoryName(path)!, RotationName));
+            File.WriteAllText(path, RejectLine + "\n");
+            var resumed = reader.Drain();
+            Assert.False(resumed.HadReadError);
+            Assert.Equal(new[] { "example.com", "ads.doubleclick.net" }, resumed.Lines.Select(line => line.Name));
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Fact]
+    public void Drain_flags_an_uncorrelated_gzip_without_recounting_previously_read_rows()
+    {
+        var path = NewTempPath();
+        try
+        {
+            File.WriteAllText(path, PassLine + "\n");
+            var reader = new QueryLogReader(path);
+            Assert.Single(reader.Drain().Lines);
+            var rotated = Path.Combine(Path.GetDirectoryName(path)!, RotationName);
+            File.Move(path, rotated);
+            // Model a gzip whose copy came from before the cleared-prefix marker was visible.
+            File.WriteAllText(rotated, PassLine + "\n" + PassLine + "\n");
+            CompressRotation(rotated);
+            File.WriteAllText(path, RejectLine + "\n");
+
+            var next = reader.Drain();
+            Assert.True(next.HadReadError);
+            Assert.Equal("ads.doubleclick.net", Assert.Single(next.Lines).Name);
+            Assert.Empty(reader.Drain().Lines);
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Fact]
+    public void Drain_reports_when_a_known_file_disappears_without_a_rotation()
+    {
+        var path = NewTempPath();
+        try
+        {
+            File.WriteAllText(path, PassLine + "\n");
+            var reader = new QueryLogReader(path);
+            Assert.Single(reader.Drain().Lines);
+            File.Move(path, path + ".unrelated");
+            File.WriteAllText(path, RejectLine + "\n");
+
+            var next = reader.Drain();
+            Assert.True(next.HadReadError);
+            Assert.Equal("ads.doubleclick.net", Assert.Single(next.Lines).Name);
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Fact]
+    public void Drain_reads_the_lines_and_clears_consumed_contents()
     {
         var path = NewTempPath();
         try
@@ -59,14 +184,14 @@ public class QueryLogReaderTests
             Assert.Equal("example.com", drained.Lines[0].Name);
             Assert.Equal(QueryAction.Reject, drained.Lines[1].Action);
 
-            // Shred (IC-QM4): the on-disk file is now truncated to zero — at-rest history is gone.
-            Assert.Equal(0, new FileInfo(path).Length);
+            // Retire the text while leaving the active writer's file offsets intact.
+            Assert.DoesNotContain(PassLine, File.ReadAllText(path));
         }
         finally { CleanupDir(path); }
     }
 
     [Fact]
-    public void Drain_a_second_time_after_shred_returns_nothing()
+    public void Drain_does_not_report_consumed_lines_again()
     {
         var path = NewTempPath();
         try
@@ -77,11 +202,11 @@ public class QueryLogReaderTests
             var first = reader.Drain();
             Assert.Single(first.Lines);
 
-            // The first drain shredded the file; the second sees an empty (but present) file.
+            // The second drain sees the same file with no new bytes.
             var second = reader.Drain();
             Assert.False(second.HadReadError);
             Assert.Empty(second.Lines);
-            Assert.Equal(0, new FileInfo(path).Length);
+            Assert.DoesNotContain(PassLine, File.ReadAllText(path));
         }
         finally { CleanupDir(path); }
     }
@@ -115,53 +240,7 @@ public class QueryLogReaderTests
 
             Assert.False(drained.HadReadError);
             Assert.Empty(drained.Lines);
-            Assert.Equal(0, new FileInfo(path).Length);
-        }
-        finally { CleanupDir(path); }
-    }
-
-    [Fact]
-    public void Drain_reports_complete_lines_drops_the_partial_trailing_line_and_truncates_to_zero()
-    {
-        // Truncate-to-0 with bounded fuzz (FIX 3): a live tail can catch the proxy mid-append — a complete
-        // line + newline, then a half-written line with NO terminating newline. The reader parses only the
-        // complete-line prefix (up to the last newline), then truncates the WHOLE file to 0. The partial
-        // trailing line is therefore DROPPED this tick (not preserved on disk) — the accepted ≤1-line fuzz.
-        var path = NewTempPath();
-        try
-        {
-            File.WriteAllText(path, PassLine + "\n[2026-07-03 10:25:01]\t127.0.0.1\tpartial");
-
-            var drained = new QueryLogReader(path).Drain();
-
-            Assert.False(drained.HadReadError);
-            Assert.Single(drained.Lines);                 // only the complete line is reported
-            Assert.Equal("example.com", drained.Lines[0].Name);
-
-            // The whole file (including the partial trailing line) is truncated to zero — the partial is
-            // gone, NOT left on disk for the next drain.
-            Assert.Equal(0, new FileInfo(path).Length);
-        }
-        finally { CleanupDir(path); }
-    }
-
-    [Fact]
-    public void Drain_a_partial_line_after_shred_is_gone_next_drain()
-    {
-        // Corollary of the truncate-to-0 contract: because the partial trailing line was discarded (not
-        // preserved), a second drain finds an empty file — the dropped line does NOT reappear.
-        var path = NewTempPath();
-        try
-        {
-            File.WriteAllText(path, PassLine + "\n[2026-07-03 10:25:01]\t127.0.0.1\tpartial");
-            var reader = new QueryLogReader(path);
-
-            Assert.Single(reader.Drain().Lines); // the complete line; partial dropped + truncated
-
-            var second = reader.Drain();
-            Assert.False(second.HadReadError);
-            Assert.Empty(second.Lines);           // the partial did NOT survive to the next drain
-            Assert.Equal(0, new FileInfo(path).Length);
+            Assert.DoesNotContain(PassLine, File.ReadAllText(path));
         }
         finally { CleanupDir(path); }
     }
@@ -202,8 +281,8 @@ public class QueryLogReaderTests
 
                 Assert.False(drained.HadReadError);
                 Assert.Single(drained.Lines);
-                Assert.Equal(0, new FileInfo(path).Length); // still shredded despite the concurrent handle
             }
+            Assert.DoesNotContain(PassLine, File.ReadAllText(path));
         }
         finally { CleanupDir(path); }
     }
@@ -237,7 +316,7 @@ public class QueryLogReaderTests
     }
 
     [Fact]
-    public void Drain_a_new_append_after_shred_reads_only_the_new_bytes()
+    public void Drain_reports_only_newly_appended_rows()
     {
         // End-to-end shred cadence: drain, proxy appends more, drain again reads ONLY the new lines
         // (the first batch was shredded), confirming no double-reporting and no lost lines.
@@ -264,11 +343,10 @@ public class QueryLogReaderTests
     }
 
     [Fact]
-    public void Drain_oversized_file_truncates_and_signals_a_dropped_burst_not_a_silent_gap()
+    public void Drain_reports_and_skips_an_oversized_row_then_reads_the_next_query()
     {
-        // FIX 5: a file past the internal MaxDrainBytes cap (8 MiB) is a hostile plant or a runaway burst.
-        // The reader truncates it to self-heal but must NOT report a clean empty drain (silent data loss):
-        // it sets HadReadError so the VM can surface a "dropped a burst" indication.
+        // An unbroken row past the internal drain cap must be skipped while preserving later rows.
+
         var path = NewTempPath();
         try
         {
@@ -282,11 +360,13 @@ public class QueryLogReaderTests
                 }
             }
 
-            var drained = new QueryLogReader(path).Drain();
+            var reader = new QueryLogReader(path);
+            var drained = reader.Drain();
 
             Assert.True(drained.HadReadError);            // honest: a burst was dropped, not a silent gap
             Assert.Empty(drained.Lines);
-            Assert.Equal(0, new FileInfo(path).Length);   // still truncated so it self-heals next tick
+            File.AppendAllText(path, "\n" + PassLine + "\n");
+            Assert.Equal("example.com", Assert.Single(reader.Drain().Lines).Name);
         }
         finally { CleanupDir(path); }
     }
@@ -302,7 +382,7 @@ public class QueryLogReaderTests
             File.WriteAllText(path, PassLine + "\n");
             Assert.True(File.Exists(path));
 
-            new QueryLogReader(path).Purge();
+            Assert.True(new QueryLogReader(path).Purge());
 
             Assert.False(File.Exists(path)); // shredded from disk entirely
         }
@@ -317,10 +397,117 @@ public class QueryLogReaderTests
         {
             File.Delete(path);
 
-            new QueryLogReader(path).Purge(); // idempotent, must not throw
+            Assert.True(new QueryLogReader(path).Purge());
 
             Assert.False(File.Exists(path));
         }
         finally { CleanupDir(path); }
     }
+
+    [Fact]
+    public void Purge_removes_rotated_query_logs_and_preserves_unrelated_files()
+    {
+        var path = NewTempPath();
+        try
+        {
+            var dir = Path.GetDirectoryName(path)!;
+            var plain = Path.Combine(dir, "query-2026-11-28T13-02-04.432.log");
+            var compressed = Path.Combine(dir, "query-2026-02-05T00-01-02.001.log.gz");
+            var unrelated = Path.Combine(dir, "query-notes.log");
+            var malformed = Path.Combine(dir, "query-2026-99-99T99-99-99.999.log");
+            var operational = Path.Combine(dir, "dnscrypt-proxy-2026-11-28T13-02-04.432.log");
+            foreach (var file in new[] { path, plain, compressed, unrelated, malformed, operational })
+                File.WriteAllText(file, PassLine);
+
+            Assert.True(new QueryLogReader(path).Purge());
+
+            Assert.False(File.Exists(path));
+            Assert.False(File.Exists(plain));
+            Assert.False(File.Exists(compressed));
+            Assert.Equal(PassLine, File.ReadAllText(unrelated));
+            Assert.Equal(PassLine, File.ReadAllText(malformed));
+            Assert.Equal(PassLine, File.ReadAllText(operational));
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Fact]
+    public void Purge_can_discard_the_current_log_without_touching_possible_external_rotations()
+    {
+        var path = NewTempPath();
+        try
+        {
+            var possibleExternal = Path.Combine(Path.GetDirectoryName(path)!, "query-2026-11-28T13-02-04.432.log");
+            File.WriteAllText(path, PassLine);
+            File.WriteAllText(possibleExternal, PassLine);
+
+            Assert.True(new QueryLogReader(path).Purge(includeRotations: false));
+            Assert.False(File.Exists(path));
+            Assert.Equal(PassLine, File.ReadAllText(possibleExternal));
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Fact]
+    public void Purge_clears_log_content_when_a_writer_prevents_deletion()
+    {
+        var path = NewTempPath();
+        try
+        {
+            File.WriteAllText(path, PassLine);
+            using (var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+            {
+                Assert.False(new QueryLogReader(path).Purge());
+                Assert.Equal(0, writer.Length);
+            }
+            Assert.True(new QueryLogReader(path).Purge());
+            Assert.False(File.Exists(path));
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Fact]
+    public void Purge_reports_an_exclusively_locked_file_but_continues_cleaning_other_logs()
+    {
+        var path = NewTempPath();
+        try
+        {
+            var backup = Path.Combine(Path.GetDirectoryName(path)!, "query-2026-11-28T13-02-04.432.log");
+            File.WriteAllText(path, PassLine);
+            File.WriteAllText(backup, RejectLine);
+            var reader = new QueryLogReader(path);
+            using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.False(reader.Purge());
+                Assert.False(File.Exists(backup));
+            }
+            Assert.True(reader.Purge());
+            Assert.False(File.Exists(path));
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [Fact]
+    public void Reader_rejects_hard_linked_capture_without_modifying_either_name()
+    {
+        var path = NewTempPath();
+        try
+        {
+            var unrelated = Path.Combine(Path.GetDirectoryName(path)!, "unrelated.txt");
+            File.WriteAllText(unrelated, PassLine);
+            Assert.True(CreateHardLinkW(path, unrelated, IntPtr.Zero));
+            var reader = new QueryLogReader(path);
+
+            Assert.True(reader.Drain().HadReadError);
+            Assert.False(reader.Purge());
+            Assert.Equal(PassLine, File.ReadAllText(unrelated));
+            Assert.Equal(PassLine, File.ReadAllText(path));
+        }
+        finally { CleanupDir(path); }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool CreateHardLinkW(string name, string existing, IntPtr reserved);
 }

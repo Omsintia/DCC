@@ -53,7 +53,7 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
     /// <summary>The loaded <c>anonymized_dns.skip_incompatible</c> value (absent ⇒ false).</summary>
     private bool _loadedSkipIncompatible;
 
-    /// <summary>The loaded <c>anonymized_dns.direct_cert_fallback</c> value (absent ⇒ false).</summary>
+    /// <summary>The effective <c>anonymized_dns.direct_cert_fallback</c> value (absent ⇒ true).</summary>
     private bool _loadedDirectCertFallback;
 
     /// <summary>The staged edits awaiting Save &amp; apply (IC-9), keyed by config key path.</summary>
@@ -124,6 +124,10 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
     private bool _hasUncoveredServers;
 
     // ---- banners ----
+
+    /// <summary>Whether the two effective relay settings are strict, including staged edits.</summary>
+    [ObservableProperty]
+    private bool _areStrictSettingsApplied;
 
     /// <summary>Load-time strictness mirror: non-null while routes are non-empty AND the strict bundle is not set.</summary>
     [ObservableProperty]
@@ -272,6 +276,7 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
                 AddViaEmptyHint = null;
                 AddViaSelection.Clear();
                 ReadOnlyReason = null;
+                AreStrictSettingsApplied = false;
                 StrictBannerMessage = null;
                 DohBannerMessage = null;
                 ZeroPoolBannerMessage = null;
@@ -352,8 +357,8 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
             // AnonDNS is "enabled" when the routes key is present on disk (even if empty). The
             // DISPLAYED anonymization state derives from routes CONTENT below, never this bit.
             var routesKeyPresent = doc.GetRaw(AnonymizedDnsRoutes.KeyPath) is not null;
-            var skip = doc.TryGetBool(AnonSkipIncompatibleKey, out var s) && s;
-            var fallback = doc.TryGetBool(AnonDirectCertFallbackKey, out var f) && f;
+            var skip = ReadFlag(doc, AnonSkipIncompatibleKey);
+            var fallback = ReadFlag(doc, AnonDirectCertFallbackKey);
 
             var (serverCandidates, relayCandidates) = BuildCandidates(lists, selection);
 
@@ -564,11 +569,11 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
         }
         else
         {
-            AnonymizationStateText = $"Anonymizing {routes.Count} route(s) — DNS to those servers is relayed. The relay carries your questions, so the answering server can't see who asked.";
+            AnonymizationStateText = $"Relay routes configured: {routes.Count}. Coverage below shows which selected servers have a route.";
         }
 
         RefreshCoverage(routes, selection);
-        RefreshStrictBanner(routes);
+        RefreshStrictSettings(routes);
         RefreshDohBanner(enabled, selection);
         RefreshZeroPoolBanner(enabled, selection);
     }
@@ -660,19 +665,24 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
     /// <summary>Load-time strictness mirror: while routes are non-empty AND (skip_incompatible≠true OR
     /// direct_cert_fallback≠false), show a persistent "apply strict settings" banner (catches pre-existing
     /// weak configs, not only the enable transition). Uses the EFFECTIVE (staged) strict values.</summary>
-    private void RefreshStrictBanner(IReadOnlyList<AnonRoute> routes)
+    private void RefreshStrictSettings(IReadOnlyList<AnonRoute> routes)
     {
+        var skip = EffectiveFlag(AnonSkipIncompatibleKey, LoadedSkipIncompatible());
+        var fallback = EffectiveFlag(AnonDirectCertFallbackKey, LoadedDirectCertFallback());
+        AreStrictSettingsApplied = skip && !fallback;
         if (routes.Count == 0)
         {
             StrictBannerMessage = null;
             return;
         }
 
-        var skip = EffectiveFlag(AnonSkipIncompatibleKey, LoadedSkipIncompatible());
-        var fallback = EffectiveFlag(AnonDirectCertFallbackKey, LoadedDirectCertFallback());
-        StrictBannerMessage = (!skip || fallback)
-            ? "Anonymized DNS is not using the strict bundle — a resolver that can't be relayed could silently fall back to a direct, de-anonymizing connection. Apply strict settings."
-            : null;
+        StrictBannerMessage = (skip, fallback) switch
+        {
+            (false, true) => "Incompatible resolvers can receive queries directly, and certificate requests can bypass a relay. Apply strict settings to prevent both.",
+            (false, false) => "A resolver that cannot use a relay can receive queries directly. Apply strict settings to skip incompatible resolvers.",
+            (true, true) => "If a relay cannot fetch a resolver's certificate, the proxy can contact the resolver directly and reveal your IP address. Apply strict settings to require relayed certificate requests.",
+            _ => null,
+        };
     }
 
     /// <summary>DoH warning banner: persistent while AnonDNS-on AND doh_servers is absent-or-true
@@ -1075,7 +1085,7 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
         // (c) any staged op's key now reads != its browse-time value.
         foreach (var op in ops)
         {
-            if (op.Kind == StagedKind.Bool && DivergedBool(doc, op))
+            if (op.Kind == StagedKind.Bool && ReadFlag(doc, op.KeyPath) != op.BrowseTimeBool)
                 return PrepareResult.Conflict(
                     $"'{op.KeyPath}' changed on disk since you staged your edit — Reload to review; your staged changes stay until you Reload/Revert.");
 
@@ -1119,19 +1129,10 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
         return false;
     }
 
-    private static bool DivergedBool(TomlConfigDocument doc, StagedOp op)
-    {
-        var browse = op.BrowseTimeBool ?? false;
-        var present = doc.TryGetBool(op.KeyPath, out var now);
-        return present ? now != browse : browse != DefaultFlag(op.KeyPath);
-    }
-
-    private static bool DefaultFlag(string keyPath) => keyPath switch
-    {
-        "dnscrypt_servers" or "doh_servers" or "ipv4_servers" => true,
-        // anonymized_dns.skip_incompatible / direct_cert_fallback default false (absent = off).
-        _ => false,
-    };
+    private static bool ReadFlag(TomlConfigDocument doc, string keyPath) =>
+        doc.TryGetBool(keyPath, out var value)
+            ? value
+            : keyPath is "dnscrypt_servers" or "doh_servers" or "ipv4_servers" or AnonDirectCertFallbackKey;
 
     /// <summary>Maps a save outcome onto the state surfaces (reload-first ordering, mirror ResolversViewModel).
     /// On a write-LANDED outcome (Applied/RestartFailed/ProxyRejected) the stash is persisted (never at toggle
@@ -1160,6 +1161,7 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
                     _ui.Post(() =>
                     {
                         ProxyRejectedMessage = null;
+                        BaseSha256 = outcome.BaseSha256 ?? BaseSha256;
                         SaveNotice = "Configuration saved and applied — an edit made during the save is still unsaved.";
                     });
                 }
@@ -1195,6 +1197,15 @@ public sealed partial class AnonymizedDnsViewModel : ObservableObject, IDisposab
             case ConfigSaveOutcomeKind.HelperIncompatible:
                 _ui.Post(() => HelperIncompatibleMessage = outcome.Message
                     ?? "helper protocol version does not match this app — update the helper and app together, then retry");
+                break;
+
+            case ConfigSaveOutcomeKind.Restored:
+            case ConfigSaveOutcomeKind.RestoredUnverified:
+                _ui.Post(() =>
+                {
+                    BaseSha256 = outcome.BaseSha256 ?? BaseSha256;
+                    SaveError = outcome.Message ?? "The helper restored the previous configuration. Your edits are still unsaved.";
+                });
                 break;
 
             case ConfigSaveOutcomeKind.Rejected:

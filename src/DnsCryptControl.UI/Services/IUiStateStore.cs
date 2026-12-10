@@ -10,4 +10,12 @@ public interface IUiStateStore
 
     /// <summary>Persists the UI state atomically; failures are swallowed (these are non-critical prefs).</summary>
     void Save(UiState state);
+
+    bool SetPostQuantumPoolConsent(string? fingerprint)
+    {
+        var state = Load();
+        state.PostQuantumPoolConsent = fingerprint;
+        Save(state);
+        return Load().PostQuantumPoolConsent == fingerprint;
+    }
 }

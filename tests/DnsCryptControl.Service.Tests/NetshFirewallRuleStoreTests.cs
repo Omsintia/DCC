@@ -48,50 +48,40 @@ public class NetshFirewallRuleStoreTests
         Assert.True(psi.CreateNoWindow);
     }
 
-    /// <summary>Always-safe <see cref="IProxyConfigSafetyCheck"/> stub for the live round-trip
-    /// (mirrors the private SafeConfigCheck fake in FirewallKillSwitchTests).</summary>
-    private sealed class AlwaysSafeConfigCheck : IProxyConfigSafetyCheck
-    {
-        public (bool Safe, string? Reason) IsSafeUnderPort53Block() => (true, null);
-    }
-
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public void Netsh_addRemoveDetect_roundTrip_onLiveFirewall()
     {
         if (!OperatingSystem.IsWindows()) return;
-        // Requires elevation + MpsSvc running. The ManualIntegration trait keeps this out of CI
-        // (Category!=ManualIntegration); run it explicitly as Administrator.
+        // Requires the confirmed disposable-VM harness, elevation and the Windows Firewall service.
 
-        var backupFile = System.IO.Path.Combine(
-            System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json");
+        var netsh = new NetshFirewallRuleStore();
+        var observer = new ComFirewallRuleStore();
+        var prefix = $"DnsCryptControl manual netsh test {Guid.NewGuid():N}";
+        var rules = new[]
+        {
+            new FirewallRuleDescriptor(prefix + " UDP", "Manual netsh test", 17, "64531"),
+            new FirewallRuleDescriptor(prefix + " TCP", "Manual netsh test", 6, "64532"),
+            new FirewallRuleDescriptor(prefix + " TCP alternate", "Manual netsh test", 6, "64533"),
+        };
+        var before = observer.ListNamesForEgress();
+        Assert.All(rules, rule => Assert.DoesNotContain(rule.Name, before));
         try
         {
-            var store = new NetshFirewallRuleStore();
-            var backup = new DnsCryptControl.Service.State.DnsBackupStore(backupFile);
-            var ks = new FirewallKillSwitch(store, backup, new AlwaysSafeConfigCheck());
+            foreach (var rule in rules) netsh.Add(rule);
+            var added = observer.ListNamesForEgress();
+            Assert.All(rules, rule => Assert.Contains(rule.Name, added));
 
-            // Step 1: Enable - three rules must be added.
-            var enableResult = ks.SetKillSwitch(true);
-            Assert.True(enableResult.Success, $"Enable failed: {enableResult.Message}");
-            Assert.True(ks.IsKillSwitchActive(), "kill switch should be active after enable");
-            var names = store.ListNames();
-            Assert.Contains(FirewallKillSwitch.RuleNameUdp53, names);
-            Assert.Contains(FirewallKillSwitch.RuleNameTcp53, names);
-            Assert.Contains(FirewallKillSwitch.RuleNameTcp853, names);
-
-            // Step 2: Disable - all three rules must be removed.
-            var disableResult = ks.SetKillSwitch(false);
-            Assert.True(disableResult.Success, $"Disable failed: {disableResult.Message}");
-            Assert.False(ks.IsKillSwitchActive(), "kill switch should be inactive after disable");
-            var namesAfter = store.ListNames();
-            Assert.DoesNotContain(FirewallKillSwitch.RuleNameUdp53, namesAfter);
-            Assert.DoesNotContain(FirewallKillSwitch.RuleNameTcp53, namesAfter);
-            Assert.DoesNotContain(FirewallKillSwitch.RuleNameTcp853, namesAfter);
+            foreach (var rule in rules) netsh.Remove(rule.Name);
+            var removed = observer.ListNamesForEgress();
+            Assert.All(rules, rule => Assert.DoesNotContain(rule.Name, removed));
         }
         finally
         {
-            try { System.IO.File.Delete(backupFile); } catch (System.IO.IOException) { }
+            // Cleanup via the independent store even if netsh or an assertion failed midway.
+            foreach (var rule in rules) observer.Remove(rule.Name);
+            var remaining = observer.ListNamesForEgress();
+            Assert.All(rules, rule => Assert.DoesNotContain(rule.Name, remaining));
         }
     }
 }

@@ -12,6 +12,27 @@ public sealed class UiStateStoreTests
         Path.Combine(Path.GetTempPath(), "uistate-" + Path.GetRandomFileName(), "ui-state.json");
 
     [Fact]
+    public void Stale_ordinary_preference_saves_cannot_grant_or_reinstate_revoked_pool_consent()
+    {
+        var path = TempPath();
+        try
+        {
+            var store = new UiStateStore(path);
+            Assert.True(store.SetPostQuantumPoolConsent("approved"));
+            var beforeRevocation = store.Load();
+            Assert.True(store.SetPostQuantumPoolConsent(null));
+            beforeRevocation.Theme = "Dark";
+            store.Save(beforeRevocation);
+            Assert.Null(store.Load().PostQuantumPoolConsent);
+            Assert.Equal("Dark", store.Load().Theme);
+        }
+        finally
+        {
+            if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true);
+        }
+    }
+
+    [Fact]
     public void Load_missingFile_returnsDefaults()
     {
         var store = new UiStateStore(TempPath());

@@ -11,4 +11,5 @@ public interface IResolverListReader
 {
     /// <summary>Reads every configured source's list, returning one snapshot per source (empty when the config has no sources).</summary>
     IReadOnlyList<ResolverListSnapshot> ReadAll();
+    IReadOnlyList<ResolverListSnapshot> ReadAll(DnsCryptControl.Core.Toml.TomlConfigDocument document) => ReadAll();
 }

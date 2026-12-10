@@ -19,4 +19,5 @@ public sealed record SettingDescriptor(
     string Group,
     bool Deprecated = false,
     string? ReplacedBy = null,
-    string? Friendly = null);
+    string? Friendly = null,
+    string? DisplayName = null);

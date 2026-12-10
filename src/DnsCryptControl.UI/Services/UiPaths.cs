@@ -90,9 +90,9 @@ public static class UiPaths
     /// <summary>
     /// True when a <c>WriteRuleFile</c> request carrying <paramref name="content"/> for
     /// <paramref name="kind"/> would exceed the transport's per-request byte cap. Mirrors
-    /// <c>ConfigFileService</c>'s size pre-check: it serializes the ACTUAL envelope+payload
-    /// frame the client would send (JSON string-escaping inflation included) and compares
-    /// the UTF-8 byte count against <see cref="IpcSerializer.MaxBytes"/> — the same
+    /// <c>ConfigFileService</c>'s size pre-check for content that could fit: it serializes the
+    /// ACTUAL envelope+payload frame the client would send (JSON string-escaping inflation included)
+    /// and compares the UTF-8 byte count against <see cref="IpcSerializer.MaxBytes"/> — the same
     /// <c>&gt; MaxBytes</c> boundary <c>IpcFraming.WriteFrameAsync</c> enforces, so a body
     /// sized to land exactly at the cap is accepted. The transport itself fails closed on
     /// oversize (C1), but that surfaces as a lost reply; this gives the friendly outcome
@@ -100,6 +100,9 @@ public static class UiPaths
     /// </summary>
     public static bool RuleFileTooLarge(string kind, string content)
     {
+        // UTF-8 JSON uses at least one byte per UTF-16 code unit, before adding the envelope.
+        if (content is { Length: > IpcSerializer.MaxBytes }) return true;
+
         var payloadJson = IpcSerializer.SerializePayload(new WriteRuleFilePayload(kind, content));
         var requestJson = IpcSerializer.Serialize(new IpcRequest(IpcCommandType.WriteRuleFile, payloadJson));
         return Encoding.UTF8.GetByteCount(requestJson) > IpcSerializer.MaxBytes;

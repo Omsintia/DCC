@@ -19,6 +19,18 @@ public class QueryLogParserTests
     private const string SynthLine = "[2026-07-03 10:24:59]\t127.0.0.1\texample.com\tAAAA\tSYNTH\t2ms\t-\t-";
     private const string NxDomainLine = "[2026-07-03 10:24:59]\t127.0.0.1\tnonexistent-xyz-12345.invalid\tA\tNXDOMAIN\t174ms\ta-and-a\t-";
 
+    [Fact]
+    public void Tagged_tsv_layout_keeps_numeric_query_types_and_the_relay_column()
+    {
+        // 2.1.20 PluginQueryLog.Eval emits an unknown RR type as decimal in the same eight-column TSV format.
+        const string row = "[2026-11-22 10:15:00]\t::1\tservice.example\t65400\tPASS\t14ms\tresolver\trelay";
+        var parsed = QueryLogParser.ParseLine(row);
+        Assert.NotNull(parsed);
+        Assert.Equal("65400", parsed.Type);
+        Assert.Equal("resolver", parsed.Server);
+        Assert.Equal("relay", parsed.Relay);
+    }
+
     // --------------------------------------------------------------- the 5 ground-truth taxonomy rows
 
     [Fact]

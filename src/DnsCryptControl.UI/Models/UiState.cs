@@ -28,6 +28,9 @@ public sealed class UiState
     /// <summary>Start hidden to the notification-area tray instead of showing the window (Phase 5f).</summary>
     public bool StartMinimized { get; set; }
 
+    /// <summary>Fingerprint of the exact pool identities approved for user-initiated PQ rechecks.</summary>
+    public string? PostQuantumPoolConsent { get; set; }
+
     /// <summary>Closing the window hides to the tray (status polling continues) instead of exiting (Phase 5f).</summary>
     public bool MinimizeToTrayOnClose { get; set; }
 

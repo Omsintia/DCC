@@ -46,30 +46,23 @@ public static class ConfigValidator
         {
             var path = prefix.Length == 0 ? key : $"{prefix}.{key}";
             var value = table[key];
-
-            if (value is TomlTable)
+            var descriptor = ConfigCatalog.Find(path);
+            if (prefix.Length == 0 && ConfigCatalog.Sections.Contains(key))
             {
-                if (prefix.Length == 0)
-                {
-                    // top-level table => a [section]
-                    if (ConfigCatalog.Sections.Contains(key))
-                        ValidateTable(doc, path, DynamicSections.Contains(key), issues);
-                    else if (!suppressUnknown)
-                        issues.Add(new ValidationIssue(path, $"Unknown section '[{path}]'.", ValidationSeverity.Warning));
-                }
+                if (value is TomlTable)
+                    ValidateTable(doc, path, DynamicSections.Contains(key), issues);
                 else
-                {
-                    // nested table within a section (e.g. a dynamic <name> sub-table)
-                    ValidateTable(doc, path, suppressUnknown, issues);
-                }
+                    issues.Add(new ValidationIssue(path, $"Section '[{path}]' expects a table.", ValidationSeverity.Error));
                 continue;
             }
 
-            var descriptor = ConfigCatalog.Find(path);
             if (descriptor is null)
             {
-                if (!suppressUnknown)
-                    issues.Add(new ValidationIssue(path, $"Unknown key '{path}'.", ValidationSeverity.Warning));
+                if (value is TomlTable && prefix.Length > 0)
+                    ValidateTable(doc, path, suppressUnknown, issues);
+                else if (!suppressUnknown)
+                    issues.Add(new ValidationIssue(path, value is TomlTable ? $"Unknown section '[{path}]'." :
+                        $"Unknown key '{path}'.", ValidationSeverity.Warning));
                 continue;
             }
 
@@ -94,11 +87,12 @@ public static class ConfigValidator
         SettingValueType.Long => value is long,
         SettingValueType.Float => value is double or long,
         SettingValueType.String => value is string,
-        SettingValueType.StringArray => value is TomlArray,
+        SettingValueType.StringArray => value is TomlArray strings && strings.All(item => item is string),
+        SettingValueType.UInt16Array => value is TomlArray ids && ids.All(item => item is long id && id is >= 0 and <= ushort.MaxValue),
         SettingValueType.Table => value is TomlTable,
         // An array of inline tables (anonymized_dns.routes = [ {..}, {..} ]) is a TomlArray; the
         // [[section.key]] array-of-tables form is a TomlTableArray. Accept both.
-        SettingValueType.TableArray => value is TomlArray or TomlTableArray,
+        SettingValueType.TableArray => value is TomlTableArray || value is TomlArray tables && tables.All(item => item is TomlTable),
         _ => false,
     };
 }

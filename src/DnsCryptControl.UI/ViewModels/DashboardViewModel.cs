@@ -2,6 +2,8 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using DnsCryptControl.Core.Security;
+using DnsCryptControl.Core.Sources;
 using DnsCryptControl.Ipc;
 using DnsCryptControl.Ipc.Commands;
 using DnsCryptControl.Platform.Diagnostics;
@@ -40,7 +42,10 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     private readonly IHelperClient _helper;
     private readonly IProtectionStateReader _stateReader;
     private readonly IActiveResolverReader _resolverReader;
-    private readonly IResolverListReader _listReader;
+    private ResolverListEntry? _displayedResolver;
+    private readonly DashboardPostQuantumReader? _postQuantum;
+    [ObservableProperty]
+    private PostQuantumSummary _postQuantumSummary = new("Post-quantum DNSCrypt: waiting for proxy status.");
     private readonly IUiDispatcher _ui;
     private readonly IQueryLogSession _querySession;
     private readonly IUiStateStore _uiStateStore;
@@ -51,6 +56,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     private PeriodicTimer? _pollTimer;
     private Task? _pollLoop;
     private CancellationTokenSource? _pollCts;
+    private volatile bool _pollStatusOnly;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
 
     /// <summary>5j warm-up: when protection was FIRST OBSERVED on this session (VM clock), null when off.
@@ -118,6 +124,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     /// <summary>Whether browsers' built-in DoH is currently disabled by policy (Phase 5f). Derived from
     /// the SAME diagnostics snapshot the badge uses — never a second source (5e-VM-1 discipline).</summary>
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(BrowserDohLabel))]
     private bool _browserDohEnabled;
 
     /// <summary>True only when <see cref="BrowserDohEnabled"/> reflects a LIVE diagnostics reading
@@ -125,13 +132,23 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     /// which run only while protected — so when this is false the toggle is honestly "unknown" (shown
     /// disabled) rather than asserting a stale value.</summary>
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(BrowserDohLabel))]
     private bool _browserDohStateKnown;
 
+    public string BrowserDohLabel => (BrowserDohStateKnown, BrowserDohEnabled) switch
+    {
+        (false, _) => "Browser DoH: unknown",
+        (true, true) => "Browser DoH: blocked",
+        (true, false) => "Browser DoH: allowed",
+    };
+
     // --- Phase 5i: live query KPIs + recent activity, read from the shared per-session query-log session.
-    //     Populated while logging is on; revert to the off-prompt (and RecentQueries clears) the instant
-    //     logging is turned off — query-derived data is shown ONLY while logging is explicitly on.
-    private const string QueryOffPrompt = "Shown once query logging is on — turn it on in the Query Monitor tab.";
+    //     Turning off logging clears the displayed session values and recent queries.
     private const int MaxRecentQueries = 5;
+    private const string NoAdapterReading = "No current adapter reading.";
+
+    [ObservableProperty]
+    private string _adapterDnsSummary = NoAdapterReading;
 
     /// <summary>True while query logging is on — gates whether the KPI cards + Live Activity show live
     /// values or the off-prompt.</summary>
@@ -139,20 +156,32 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     private bool _loggingActive;
 
     [ObservableProperty]
-    private string _queriesValue = QueryOffPrompt;
+    private bool _captureNeedsAttention;
 
     [ObservableProperty]
-    private string _blockedValue = QueryOffPrompt;
+    private bool _queryCountsMayBeIncomplete;
 
     [ObservableProperty]
-    private string _avgLatencyValue = QueryOffPrompt;
+    private string _queriesValue = string.Empty;
 
     [ObservableProperty]
-    private string _answeredLocallyValue = QueryOffPrompt;
+    private string _blockedValue = string.Empty;
+
+    [ObservableProperty]
+    private string _avgLatencyValue = string.Empty;
+
+    [ObservableProperty]
+    private string _answeredLocallyValue = string.Empty;
 
     /// <summary>The most recent queries (newest first) shown in the Live Activity card while logging is
     /// on. Cleared on off — never persisted, never shown when logging is off.</summary>
     public ObservableCollection<QueryRowViewModel> RecentQueries { get; } = new();
+
+    /// <summary>The current capture owns the rankings; the Dashboard keeps no separate domain history.</summary>
+    public IReadOnlyList<DomainQueryCount> TopDomains =>
+        CanShowQueryData ? _querySession.TopDomains : Array.Empty<DomainQueryCount>();
+
+    private bool CanShowQueryData => _querySession.LoggingActive && !_querySession.CaptureNeedsAttention;
 
     /// <param name="pollInterval">
     /// The poll-loop tick interval; defaults to ~1.5s. Exposed only so tests can inject a
@@ -166,24 +195,25 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         IHelperClient helper,
         IProtectionStateReader stateReader,
         IActiveResolverReader resolverReader,
-        IResolverListReader listReader,
         IUiDispatcher ui,
         IQueryLogSession querySession,
         IUiStateStore uiStateStore,
         TimeSpan? pollInterval = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        DashboardPostQuantumReader? postQuantum = null,
+        IEasyCryptService? easyCrypt = null)
     {
         ArgumentNullException.ThrowIfNull(helper);
         ArgumentNullException.ThrowIfNull(stateReader);
         ArgumentNullException.ThrowIfNull(resolverReader);
-        ArgumentNullException.ThrowIfNull(listReader);
         ArgumentNullException.ThrowIfNull(ui);
         ArgumentNullException.ThrowIfNull(querySession);
         ArgumentNullException.ThrowIfNull(uiStateStore);
         _helper = helper;
         _stateReader = stateReader;
         _resolverReader = resolverReader;
-        _listReader = listReader;
+        _postQuantum = postQuantum;
+        _easyCrypt = easyCrypt;
         _ui = ui;
         _querySession = querySession;
         _uiStateStore = uiStateStore;
@@ -221,17 +251,26 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
 
             if (result is null)
             {
-                await ReconcileAfterLostReplyAsync(turningOn, killSwitchOptIn, ct).ConfigureAwait(false);
-                return;
+                result = await ReconcileAfterLostReplyAsync(turningOn, killSwitchOptIn, ct).ConfigureAwait(false);
             }
 
-            if (result.Success)
+            if (result is { Success: true })
             {
                 _ui.Post(() =>
                 {
                     Advisory = result.Value!.KillSwitchAdvisory;
                     RebootRecommended = result.Value!.RebootRecommended;
                 });
+            }
+            else if (result is not null)
+            {
+                var action = turningOn ? "turning protection on" : "turning protection off";
+                var detail = MessageScrub.Redact(result.Message)?.Trim();
+                var guidance = result.Code == IpcErrorCode.Conflict
+                    ? "Review your adapter’s DNS settings in Windows."
+                    : "Open Logs & Diagnostics for details.";
+                var warning = $"Couldn’t finish {action}. " + (string.IsNullOrEmpty(detail) ? "" : detail + " ") + guidance;
+                _ui.Post(() => Advisory = warning);
             }
             // Whether success or failure, RefreshAsync recomputes the truthful status —
             // never assume green here; a failure must never be shown as protected.
@@ -249,21 +288,18 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     /// SAME verb (idempotent) if the observed state still disagrees with the target.
     /// Never calls the opposite verb (no blind rollback).
     /// </summary>
-    private async Task ReconcileAfterLostReplyAsync(bool targetOn, bool killSwitchOptIn, CancellationToken ct)
+    private async Task<Result<ProtectionResponse>?> ReconcileAfterLostReplyAsync(bool targetOn, bool killSwitchOptIn, CancellationToken ct)
     {
         var intent = _stateReader.Read();
         var diagnostics = await _helper.RunDiagnosticsAsync(ct).ConfigureAwait(false);
 
         var observedOn = intent.ProtectionEnabled && IsNoLeakVerified(diagnostics);
 
-        if (observedOn != targetOn)
-        {
-            _ = targetOn
-                ? await _helper.EnableProtectionAsync(killSwitchOptIn, ct).ConfigureAwait(false)
-                : await _helper.DisableProtectionAsync(ct).ConfigureAwait(false);
-        }
+        if (observedOn == targetOn) return null;
 
-        await RefreshAsync(ct).ConfigureAwait(false);
+        return targetOn
+            ? await _helper.EnableProtectionAsync(killSwitchOptIn, ct).ConfigureAwait(false)
+            : await _helper.DisableProtectionAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -390,66 +426,92 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     /// the calling command cancelled its own token. <paramref name="ct"/> is still honored
     /// for the actual awaited helper/IO calls below.</para>
     /// </summary>
-    public async Task RefreshAsync(CancellationToken ct)
+    public Task RefreshAsync(CancellationToken ct) => RefreshAsync(statusOnly: false, ct);
+
+    internal async Task RefreshAsync(bool statusOnly, CancellationToken ct)
     {
+        // Navigating away cancels the poll. An IPC cancellation may return a null reply,
+        // and a previously queued dispatcher callback can run after the tab has changed.
+        void Publish(Action update) => _ui.Post(() =>
+        {
+            if (!ct.IsCancellationRequested) update();
+        });
+
+        StatusResponse? AcceptStatus(Result<StatusResponse>? result)
+        {
+            if (ct.IsCancellationRequested) return null;
+            var value = result is { Success: true } ? result.Value : null;
+            if (value?.ProtocolVersion == IpcProtocol.Version) return value;
+
+            // F20: never trust the remaining fields from a different helper protocol.
+            Publish(() =>
+            {
+                Status = value is null ? ProtectionStatusView.HelperUnavailable : ProtectionStatusView.HelperIncompatible;
+                SyncEasyCryptFallback(null);
+                PostQuantumSummary = value is null
+                    ? new("Post-quantum DNSCrypt: helper unavailable.")
+                    : new("Post-quantum DNSCrypt: update the helper and app together to check status.");
+                BrowserDohStateKnown = false;
+            });
+            return null;
+        }
+
+        void PublishStatus(StatusResponse value, bool isProtected, string? easyCryptState, bool publishRoute) => Publish(() =>
+        {
+            ProxyRunning = value.ProxyRunning;
+            KillSwitchEnabled = value.KillSwitchEnabled;
+            LeakMitigationsEnabled = value.LeakMitigationsEnabled;
+            var wasCombined = _appliedEasyCryptAllowsClassic.HasValue;
+            SyncEasyCryptFallback(value.EasyCryptAllowsClassic);
+            if (publishRoute)
+            {
+                if (easyCryptState is not null)
+                    PostQuantumSummary = DescribeEasyCryptRoute(easyCryptState, isProtected, value.ProxyRunning);
+                else if (wasCombined)
+                    PostQuantumSummary = new("Post-quantum DNSCrypt: checking the configured resolver.");
+            }
+            if (!_killSwitchSeeded)
+            {
+                _killSwitchSeeded = true;
+                if (value.KillSwitchEnabled) KillSwitchOptIn = true;
+            }
+        });
+
         await _refreshGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
+            if (ct.IsCancellationRequested) return;
             var intent = _stateReader.Read();
             var isProtected = intent.ProtectionEnabled;
-            _ui.Post(() => IsProtected = isProtected);
-
-            var status = await _helper.GetStatusAsync(ct).ConfigureAwait(false);
-            if (status is null || !status.Success)
+            Publish(() =>
             {
-                _ui.Post(() =>
-                {
-                    Status = ProtectionStatusView.HelperUnavailable;
-                    BrowserDohStateKnown = false; // helper down → browser-DoH state unknown
-                });
-                return;
-            }
-
-            var statusValue = status.Value!;
-
-            // F20 version handshake: a helper on a different protocol version cannot be
-            // trusted for ANY other field in this response, so this is a hard stop —
-            // never fall through to diagnostics, never reach ProtectedVerified.
-            if (statusValue.ProtocolVersion != IpcProtocol.Version)
-            {
-                _ui.Post(() =>
-                {
-                    Status = ProtectionStatusView.HelperIncompatible;
-                    BrowserDohStateKnown = false; // can't trust any field from an incompatible helper
-                });
-                return;
-            }
-
-            _ui.Post(() =>
-            {
-                ProxyRunning = statusValue.ProxyRunning;
-                KillSwitchEnabled = statusValue.KillSwitchEnabled;
-                LeakMitigationsEnabled = statusValue.LeakMitigationsEnabled;
+                IsProtected = isProtected;
+                if (!isProtected) RebootRecommended = false;
             });
 
-            if (!_killSwitchSeeded)
+            var statusValue = AcceptStatus(await _helper.GetStatusAsync(ct).ConfigureAwait(false));
+            if (statusValue is null) return;
+            var easyCryptState = GetEasyCryptState(statusValue);
+            var refreshRouteAfterDiagnostics = !statusOnly && isProtected && statusValue.ProxyRunning && easyCryptState is not null;
+            PublishStatus(statusValue, isProtected, easyCryptState, publishRoute: !refreshRouteAfterDiagnostics);
+
+            if (!statusOnly && easyCryptState is null && _postQuantum is not null)
             {
-                // The opt-in was already seeded from the persisted preference in the ctor (recommended
-                // default = on). Run once, on the first successful refresh: if the kill switch is
-                // ACTUALLY armed right now (e.g. a relaunch while protected) but the toggle reads off,
-                // force it ON so we never silently drop an active kill switch on the next off->on toggle.
-                // Only ever strengthens to ON here — the stored pref already carries any explicit OFF.
-                _killSwitchSeeded = true;
-                if (statusValue.KillSwitchEnabled && !KillSwitchOptIn)
-                    _ui.Post(() => KillSwitchOptIn = true);
+                var summary = await Task.Run(() => _postQuantum.Read(statusValue.ProxyRunning, statusValue.ProxyStartedUtc, _clock(), statusValue.LogStart), ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+                Publish(() => PostQuantumSummary = summary);
             }
 
-            var resolverName = _resolverReader.ReadPrimaryName();
-            _ui.Post(() => ActiveResolverName = resolverName);
+            if (!statusOnly)
+            {
+                var resolver = await Task.Run(_resolverReader.ReadPrimaryEntry, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+                Publish(() => DisplayConfiguredResolver(resolver));
+            }
 
             if (!isProtected)
             {
-                _ui.Post(() =>
+                Publish(() =>
                 {
                     _protectionEnabledAt = null;   // 5j: clear the warm-up window when protection is off
                     _verifiedThisSession = false;
@@ -466,17 +528,33 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
             // fields so a later recovery re-arms the cold-start window rather than snapping to a verdict.
             if (!statusValue.ProxyRunning)
             {
-                _ui.Post(() =>
-                {
-                    _protectionEnabledAt = null;
-                    _verifiedThisSession = false;
-                    Status = ProtectionStatusView.ProxyStopped;
-                    BrowserDohStateKnown = false; // diagnostics not run → browser-DoH state unknown
-                });
+                Publish(ShowProxyStopped);
+                return;
+            }
+
+            if (statusOnly)
+            {
+                Publish(() => SyncPassiveEasyCryptStatus(easyCryptState));
                 return;
             }
 
             var diagnostics = await _helper.RunDiagnosticsAsync(ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return;
+            var proxyGenerationChanged = false;
+            if (refreshRouteAfterDiagnostics)
+            {
+                var latest = AcceptStatus(await _helper.GetStatusAsync(ct).ConfigureAwait(false));
+                if (latest is null) return;
+                easyCryptState = GetEasyCryptState(latest);
+                PublishStatus(latest, isProtected, easyCryptState, publishRoute: true);
+                if (!latest.ProxyRunning)
+                {
+                    Publish(ShowProxyStopped);
+                    return;
+                }
+                proxyGenerationChanged = latest.ProxyStartedUtc != statusValue.ProxyStartedUtc;
+            }
+
             if (diagnostics is null || !diagnostics.Success)
             {
                 // The GetStatus frame above already proved the helper REACHABLE and the proxy RUNNING. A
@@ -486,7 +564,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                 // raise the blocking banner and disable the controls — the exact deadlock where a broken route
                 // (which makes the self-check fail) would lock the user out of fixing it. The genuine
                 // "helper unreachable" signal still fires ONLY from the GetStatusAsync failure branch above.
-                _ui.Post(() =>
+                Publish(() =>
                 {
                     if (_protectionEnabledAt is null && !_verifiedThisSession)
                         _protectionEnabledAt = _clock();
@@ -498,9 +576,10 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            var verified = IsNoLeakVerified(diagnostics);
+            var allLoopback = diagnostics.Value!.AdapterDns.AllLoopback;
+            var verified = !proxyGenerationChanged && IsNoLeakVerified(diagnostics);
             var browserDoh = diagnostics.Value!.Hardening.BrowserDohPoliciesPresent;
-            _ui.Post(() =>
+            Publish(() =>
             {
                 // 5j: stamp the warm-up window on the FIRST observed protected state — covers the reboot /
                 // relaunch / enabled-out-of-band paths too, not just the in-session toggle. Guarded so it
@@ -520,7 +599,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                     next = ProtectionStatusView.ProtectedVerified;
                     _verifiedThisSession = true; // once verified, a later failure is a REAL fault
                 }
-                else if (IsWarmingUp(diagnostics))
+                else if (proxyGenerationChanged && allLoopback || IsWarmingUp(diagnostics))
                 {
                     next = ProtectionStatusView.Verifying;
                 }
@@ -529,15 +608,32 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                     next = ProtectionStatusView.PartiallyProtected;
                 }
 
-                Status = next;
+                Status = allLoopback ? easyCryptState switch
+                {
+                    "blocked" => ProtectionStatusView.EasyCryptPaused,
+                    "checking" => ProtectionStatusView.EasyCryptChecking,
+                    "classic" when verified => ProtectionStatusView.EasyCryptClassic,
+                    _ => next,
+                } : next;
+                var adapters = diagnostics.Value!.AdapterDns.Adapters;
+                AdapterDnsSummary = adapters.Count == 0 ? NoAdapterReading : string.Join(Environment.NewLine,
+                    adapters.Select(a => a.DnsAllLoopback ? $"{a.Name} — local proxy" : $"{a.Name} — check DNS settings"));
                 BrowserDohEnabled = browserDoh; // single source: the same snapshot the badge uses
-                BrowserDohStateKnown = true;
+                BrowserDohStateKnown = !proxyGenerationChanged;
             });
         }
         finally
         {
             _refreshGate.Release();
         }
+    }
+
+    private void ShowProxyStopped()
+    {
+        _protectionEnabledAt = null;
+        _verifiedThisSession = false;
+        Status = ProtectionStatusView.ProxyStopped;
+        BrowserDohStateKnown = false;
     }
 
     /// <summary>
@@ -587,22 +683,18 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     /// commands own <c>_inFlight</c>). Idempotent — a second call while already polling
     /// is a no-op.
     /// </summary>
-    public void StartPolling()
+    public void StartPolling(bool statusOnly = false)
     {
-        if (_pollCts is not null)
-        {
-            return; // already polling — guard on _pollCts (not _pollLoop) so a fast
-                    // tab-switch StopPolling/StartPolling pair can never leave two loops
-                    // running: StopPolling nulls _pollCts synchronously without awaiting
-                    // the loop task, so _pollCts is the only reliable "am I polling" guard.
-        }
+        if (_pollCts is not null && _pollStatusOnly == statusOnly) return;
 
+        StopPolling();
+        _pollStatusOnly = statusOnly;
         _pollCts = new CancellationTokenSource();
         _pollTimer = new PeriodicTimer(_pollInterval);
-        _pollLoop = RunPollLoopAsync(_pollTimer, _pollCts.Token);
+        _pollLoop = RunPollLoopAsync(_pollTimer, statusOnly, _pollCts.Token);
     }
 
-    private async Task RunPollLoopAsync(PeriodicTimer timer, CancellationToken ct)
+    private async Task RunPollLoopAsync(PeriodicTimer timer, bool statusOnly, CancellationToken ct)
     {
         try
         {
@@ -615,7 +707,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
 
                 try
                 {
-                    await RefreshAsync(ct).ConfigureAwait(false);
+                    await RefreshAsync(statusOnly, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -644,6 +736,9 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         ProtectionStatusView.ProtectedVerified => "You're protected",
         ProtectionStatusView.Applying => "Applying…",
         ProtectionStatusView.Verifying => "Verifying protection…",
+        ProtectionStatusView.EasyCryptChecking => "Checking the encrypted relay route",
+        ProtectionStatusView.EasyCryptPaused => "DNS is paused",
+        ProtectionStatusView.EasyCryptClassic => "Relayed DNS fallback is active",
         ProtectionStatusView.PartiallyProtected => "Partially protected — leak detected",
         ProtectionStatusView.ProxyStopped => "Protection incomplete — the DNS proxy isn't running",
         ProtectionStatusView.DiagnosticsUnavailable => "Protected — verifying DNS…",
@@ -656,14 +751,18 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     /// <summary>5h hero subtitle — one plain-language sentence under the headline.</summary>
     public string HeroSubtitle => Status switch
     {
-        ProtectionStatusView.ProtectedVerified when ActiveResolverName is { Length: > 0 } name =>
-            "Service running — encrypted DNS via " + name + ", verified by live diagnostics.",
         ProtectionStatusView.ProtectedVerified =>
-            "Service running — encrypted DNS, verified by live diagnostics.",
+            "Windows DNS points to the local proxy, and the proxy responded.",
         ProtectionStatusView.Applying =>
             "Hold on — protection is being applied.",
         ProtectionStatusView.Verifying =>
             "Protection is on — running a quick leak check to confirm your DNS is fully covered.",
+        ProtectionStatusView.EasyCryptChecking =>
+            "Waiting for Easy Crypt to verify a route allowed by your settings.",
+        ProtectionStatusView.EasyCryptPaused =>
+            "Easy Crypt has no verified route allowed by your settings. Try another preset if you need DNS now.",
+        ProtectionStatusView.EasyCryptClassic =>
+            "The proxy is using standard DNSCrypt through a relay until post-quantum DNS is available again.",
         ProtectionStatusView.PartiallyProtected =>
             "The proxy is running, but a leak check failed — some DNS may be bypassing it.",
         ProtectionStatusView.ProxyStopped =>
@@ -675,20 +774,17 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         ProtectionStatusView.HelperIncompatible =>
             "The app and its helper service are different versions — reinstall so they match.",
         ProtectionStatusView.Unprotected =>
-            "This device is using normal Windows DNS. Turn the main switch on to protect it.",
+            "Turn on protection to route this device's DNS through the encrypted proxy.",
         _ => "The protection state could not be determined.",
     };
 
     partial void OnStatusChanged(ProtectionStatusView value)
     {
+        if (value is not (ProtectionStatusView.ProtectedVerified or ProtectionStatusView.PartiallyProtected or ProtectionStatusView.Verifying
+            or ProtectionStatusView.EasyCryptChecking or ProtectionStatusView.EasyCryptPaused or ProtectionStatusView.EasyCryptClassic))
+            AdapterDnsSummary = NoAdapterReading;
         OnPropertyChanged(nameof(HeroHeadline));
         OnPropertyChanged(nameof(HeroSubtitle));
-    }
-
-    partial void OnActiveResolverNameChanged(string? value)
-    {
-        OnPropertyChanged(nameof(HeroSubtitle));
-        RefreshActiveResolverDetails(value);
     }
 
     /// <summary>Persist the kill-switch opt-in as a per-user preference (default on) so the choice
@@ -706,48 +802,31 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         _uiStateStore.Save(state);
     }
 
-    /// <summary>Disk lookup runs ONLY on a name CHANGE (the generated setter skips equal
-    /// values), never on every poll tick.</summary>
-    private void RefreshActiveResolverDetails(string? name)
+    private void DisplayConfiguredResolver(ResolverListEntry? entry)
     {
-        string? protocol = null, address = null, location = null;
-        IReadOnlyList<string> properties = Array.Empty<string>();
-        if (!string.IsNullOrEmpty(name))
+        if (ReferenceEquals(_displayedResolver, entry)) return;
+        _displayedResolver = entry;
+        ActiveResolverName = entry?.Name;
+
+        if (entry is null)
         {
-            try
-            {
-                foreach (var snapshot in _listReader.ReadAll())
-                {
-                    foreach (var entry in snapshot.Entries)
-                    {
-                        if (entry.IsRelay || entry.Stamps.Count == 0) continue;
-                        if (!string.Equals(entry.Name, name, StringComparison.Ordinal)) continue;
-                        var stamp = entry.Stamps[0];
-                        protocol = ResolverDisplay.ProtocolChip(stamp.Protocol);
-                        address = ResolverDisplay.Endpoint(stamp);
-                        location = ResolverDisplay.GuessLocation(entry.Description);
-                        var props = new List<string>(3);
-                        if (stamp.Dnssec) props.Add("DNSSEC");
-                        if (stamp.NoLog) props.Add("No log");
-                        if (stamp.NoFilter) props.Add("No filter");
-                        properties = props;
-                        break;
-                    }
-                    if (protocol is not null) break;
-                }
-            }
-            catch (Exception)
-            {
-                // Fail closed to "unknown" — the reader is documented never to throw, but a
-                // display lookup must never take the Dashboard down.
-                protocol = null; address = null; location = null;
-                properties = Array.Empty<string>();
-            }
+            ActiveResolverProtocol = null;
+            ActiveResolverAddress = null;
+            ActiveResolverLocation = null;
+            ActiveResolverProperties = Array.Empty<string>();
+            return;
         }
 
-        ActiveResolverProtocol = protocol;
-        ActiveResolverAddress = address;
-        ActiveResolverLocation = location;
+        var stamps = entry.Stamps;
+        var endpoints = stamps.Select(ResolverDisplay.Endpoint).Distinct(StringComparer.Ordinal).Take(2).ToArray();
+        var properties = new List<string>(3);
+        if (stamps.All(stamp => stamp.Dnssec)) properties.Add("DNSSEC");
+        if (stamps.All(stamp => stamp.NoLog)) properties.Add("No log");
+        if (stamps.All(stamp => stamp.NoFilter)) properties.Add("No filter");
+
+        ActiveResolverProtocol = ResolverDisplay.ProtocolChip(stamps[0].Protocol);
+        ActiveResolverAddress = endpoints is [var endpoint] ? endpoint : null;
+        ActiveResolverLocation = ResolverDisplay.GuessLocation(entry.Description);
         ActiveResolverProperties = properties;
     }
 
@@ -756,20 +835,23 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
     private void OnQuerySessionChanged(object? sender, EventArgs e) => _ui.Post(UpdateQueryKpis);
 
     /// <summary>Re-reads the shared session and publishes the KPI card values + recent queries. When
-    /// logging is off, every card shows the off-prompt and the recent list is cleared — the Dashboard
+    /// logging is off, the values and recent list are cleared — the Dashboard
     /// never shows query-derived data while logging is off. Always runs on the UI thread (ctor call +
     /// <see cref="OnQuerySessionChanged"/> posts through <see cref="_ui"/>).</summary>
     private void UpdateQueryKpis()
     {
-        var active = _querySession.LoggingActive;
+        CaptureNeedsAttention = _querySession.CaptureNeedsAttention;
+        var active = CanShowQueryData;
         LoggingActive = active;
+        QueryCountsMayBeIncomplete = active && _querySession.HadReadError;
+        OnPropertyChanged(nameof(TopDomains));
 
         if (!active)
         {
-            QueriesValue = QueryOffPrompt;
-            BlockedValue = QueryOffPrompt;
-            AvgLatencyValue = QueryOffPrompt;
-            AnsweredLocallyValue = QueryOffPrompt;
+            QueriesValue = string.Empty;
+            BlockedValue = string.Empty;
+            AvgLatencyValue = string.Empty;
+            AnsweredLocallyValue = string.Empty;
             RecentQueries.Clear();
             return;
         }

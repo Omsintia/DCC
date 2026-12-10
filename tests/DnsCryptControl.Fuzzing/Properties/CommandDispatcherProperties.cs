@@ -44,7 +44,7 @@ public class CommandDispatcherProperties
 
     // Hoisted so no property builds an inline constant array (CA1861). NOTE: these must stay OUTSIDE
     // the defined enum range — 19 left this list when VerifyResolution (protocol v4) claimed it.
-    private static readonly int[] UndefinedCommandNumbers = { -1, 20, 21, 99, 999, int.MaxValue, int.MinValue };
+    private static readonly int[] UndefinedCommandNumbers = { -1, 24, 25, 99, 999, int.MaxValue, int.MinValue };
 
     [Fact]
     [Trait("Category", "Fuzz")]
@@ -150,6 +150,10 @@ public class CommandDispatcherProperties
     [InlineData(IpcCommandType.VerifyResolution, 19)]
     // v1.3.0 (protocol v5): the read-only per-app attribution poll - appended, never inserted.
     [InlineData(IpcCommandType.GetDnsAttributions, 20)]
+    [InlineData(IpcCommandType.ApplyConfig, 21)]
+    [InlineData(IpcCommandType.GetConfigApplyResult, 22)]
+    [InlineData(IpcCommandType.RestoreConfigApply, 23)]
+    [InlineData(IpcCommandType.CheckPostQuantum, 24)]
     public void IpcCommandType_numeric_values_are_frozen(IpcCommandType verb, int wireValue) =>
         Assert.Equal(wireValue, (int)verb);
 
@@ -157,8 +161,7 @@ public class CommandDispatcherProperties
     public void IpcCommandType_has_exactly_the_snapshotted_membership() =>
         // If a member is added/removed the count changes here even if no InlineData row does - a tripwire
         // that forces the golden [Theory] above to be updated in lockstep with the wire contract.
-        // 21 as of v1.3.0 (GetDnsAttributions) - updated in lockstep with the Ipc.Tests pins.
-        Assert.Equal(21, Enum.GetValues<IpcCommandType>().Length);
+        Assert.Equal(26, Enum.GetValues<IpcCommandType>().Length);
 
     [Theory]
     [InlineData(IpcErrorCode.None, 0)]

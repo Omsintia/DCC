@@ -17,7 +17,7 @@ namespace DnsCryptControl.UI.Tests;
 /// probe (C3). Pure-POCO tests (IC-5): no WPF types, every post-await write through the
 /// injected <see cref="IUiDispatcher"/>, zero wall-clock sleeps.
 /// </summary>
-public class ResolversViewModelTests
+public partial class ResolversViewModelTests
 {
     private static readonly string Sha = new('a', 64);
     private static readonly string Sha2 = new('b', 64);
@@ -872,6 +872,51 @@ public class ResolversViewModelTests
     }
 
     [Fact]
+    public async Task Mixed_case_pins_can_be_removed_without_adding_duplicates()
+    {
+        var h = await LoadedAsync("server_names = ['CLOUDFLARE', 'quad9']\n", TwoServerList());
+        var row = Row(h.Vm, "cloudflare");
+        h.Vm.AddToPool(row);
+        Assert.False(h.Vm.IsDirty);
+        h.Vm.RemoveFromPool(row);
+        ScriptApplied(h.File, "server_names = ['quad9']\n", Sha2);
+        await h.Vm.SaveAndApplyCommand.ExecuteAsync(null);
+        var doc = TomlConfigDocument.Parse(Assert.Single(h.File.SaveCalls).Text);
+        Assert.True(doc.TryGetStringArray("server_names", out var names));
+        Assert.Equal(new[] { "quad9" }, names);
+    }
+
+    [Fact]
+    public async Task Source_error_leaves_later_rows_visible_with_the_reason_they_cannot_be_picked()
+    {
+        var parsed = ResolverListParser.Parse("## incomplete\n## later\n" +
+            "sdns://AgcAAAAAAAAABzEuMC4wLjEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5", "");
+        var list = new ResolverListSnapshot("public-resolvers", "", ResolverListState.Fresh, DateTimeOffset.UtcNow, parsed);
+        var h = await LoadedAsync("", new[] { list });
+        var row = Row(h.Vm, "later");
+        Assert.False(row.IsSelectable);
+        Assert.Contains("earlier malformed entry", row.ExclusionReason);
+        h.Vm.UseOnlyThisServer(row);
+        Assert.False(h.Vm.IsDirty);
+        Assert.Contains("earlier malformed entry", h.Vm.SaveBlockedReason);
+        Assert.Equal(0, h.Vm.EffectivePoolCount);
+    }
+
+    [Theory]
+    [InlineData("require_nolog")]
+    [InlineData("require_nofilter")]
+    public async Task An_absent_default_true_filter_can_be_turned_off_without_a_conflict(string key)
+    {
+        var h = await LoadedAsync("", TwoServerList());
+        h.Vm.ToggleFilter(key, false);
+        ScriptApplied(h.File, $"{key} = false\n", Sha2);
+        await h.Vm.SaveAndApplyCommand.ExecuteAsync(null);
+        var doc = TomlConfigDocument.Parse(Assert.Single(h.File.SaveCalls).Text);
+        Assert.True(doc.TryGetBool(key, out var value));
+        Assert.False(value);
+    }
+
+    [Fact]
     public async Task switch_to_automatic_mode_stages_an_empty_server_names()
     {
         var h = await LoadedAsync("server_names = ['cloudflare']\n", TwoServerList());
@@ -1240,9 +1285,9 @@ public class ResolversViewModelTests
         await h.Vm.AddOdohSourcesCommand.ExecuteAsync(null);
 
         var written = h.File.SaveCalls[0].Text;
-        var headerCount = System.Text.RegularExpressions.Regex.Matches(
+        var headerCount = System.Text.RegularExpressions.Regex.Count(
             written,
-            System.Text.RegularExpressions.Regex.Escape("# ODoH (Oblivious DoH) source lists")).Count;
+            System.Text.RegularExpressions.Regex.Escape("# ODoH (Oblivious DoH) source lists"));
         Assert.Equal(1, headerCount);                                          // header NOT duplicated
         Assert.Contains("[sources.'odoh-relays']", written, StringComparison.Ordinal); // missing table added
     }
@@ -1577,7 +1622,8 @@ public class ResolversViewModelTests
         h.Vm.UseOnlyThisServer(Row(h.Vm, "cloudflare"));
         var loadsAfterDirty = h.File.LoadCalls;
         await h.Vm.OnTabActivatedAsync();
-        Assert.Equal(loadsAfterDirty, h.File.LoadCalls); // dirty → no reload
+        Assert.Equal(loadsAfterDirty + 1, h.File.LoadCalls); // refresh only the PQ context while preserving staged edits
+        Assert.True(h.Vm.IsDirty);
     }
 
     // ------------------------------------------------------------------ C3: latency probe
@@ -1837,8 +1883,8 @@ public class ResolversViewModelTests
 
         // Fresh doc: server_names unchanged (no divergence) but quad9 is in disabled_server_names.
         h.File.NextLoad = ConfigLoadResult.Ok(
-            "server_names = ['cloudflare']\ndisabled_server_names = ['quad9']\n", Sha2);
-        ScriptApplied(h.File, "server_names = ['cloudflare', 'quad9']\ndisabled_server_names = ['quad9']\n", new string('c', 64));
+            "server_names = ['cloudflare']\ndisabled_server_names = ['QUAD9']\n", Sha2);
+        ScriptApplied(h.File, "server_names = ['cloudflare', 'quad9']\ndisabled_server_names = ['QUAD9']\n", new string('c', 64));
 
         await h.Vm.SaveAndApplyCommand.ExecuteAsync(null);
 

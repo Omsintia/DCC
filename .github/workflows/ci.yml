@@ -1,4 +1,4 @@
-# Phase 6 CI - per-PR gate. Thin wrapper: it only checks out, sets up the .NET 8 SDK, and runs
+# Phase 6 CI - per-PR gate. Thin wrapper: it only checks out, sets up the .NET 10 SDK, and runs
 # tools/ci/ci.ps1 (the single source of truth, which also runs locally). The gate is offline +
 # toolchain-free: a strict Release build + the full non-manual test suite (which already contains the
 # fuzz smoke, the offline crash-replay, and the differential-oracle frozen vectors).
@@ -30,10 +30,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4   # shallow is fine: the frozen-wire gate is in-memory, no git history needed
 
-      - name: Set up .NET 8 SDK
+      - name: Set up .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.422'   # pinned for a deterministic gate (floating 8.0.x pulls newer analyzers that break TreatWarningsAsErrors)
+          dotnet-version: '10.0.404'   # pinned for a deterministic gate (floating 10.0.x pulls newer analyzers that break TreatWarningsAsErrors)
 
       - name: Run per-PR gate
         shell: pwsh

@@ -97,6 +97,47 @@ public class IpRuleFileTests
     // ---------------------------------------------------------------- canonicalization (exact)
 
     [Theory]
+    [InlineData("::ffff:192.0.2.1", "192.0.2.1")]
+    [InlineData("::ffff:c000:201", "192.0.2.1")]
+    [InlineData("::ffff:192.0.2.0/120", "192.0.2.0/24")]
+    [InlineData("::ffff:192.0.2.*", "192.0.2.*")]
+    [InlineData("0:0:0:0:0:ffff:192.0.2.*", "192.0.2.*")]
+    public void Mapped_answer_rules_require_the_effective_ipv4_form(string input, string ipv4Rule)
+    {
+        // 2.1.20 plugin_{allow,block}_ip.go Eval unmapped the answer before exact/prefix/CIDR lookup.
+        string raw = input + " # local";
+        var file = IpRuleFile.Parse(raw);
+        var error = Assert.Single(file.Findings);
+        Assert.Equal(RuleLintSeverity.Error, error.Severity);
+        Assert.Contains(ipv4Rule, error.Message, StringComparison.Ordinal);
+        Assert.Equal(raw, file.Serialize());
+        Assert.Empty(IpRuleFile.Parse(ipv4Rule).Findings);
+    }
+
+    [Theory]
+    [InlineData("::ffff:*")]
+    [InlineData("::ffff:0:1:2")]
+    [InlineData("::fffe:0:0/95")]
+    public void Native_ipv6_rules_near_the_mapped_range_keep_their_meaning(string rule)
+    {
+        var file = IpRuleFile.Parse(rule);
+        Assert.Empty(file.Findings);
+        Assert.Equal(rule, file.Serialize());
+    }
+
+    [Fact]
+    public void One_octet_mapped_prefix_can_match_native_ipv6_but_needs_ipv4_for_mapped_answers()
+    {
+        const string rule = "::ffff:192.*";
+        var file = IpRuleFile.Parse(rule);
+        var finding = Assert.Single(file.Findings);
+        Assert.Equal(RuleLintSeverity.Warning, finding.Severity);
+        Assert.Contains("192.*", finding.Message, StringComparison.Ordinal);
+        Assert.IsType<IpRuleLine>(Assert.Single(file.Lines));
+        Assert.Equal(rule, file.Serialize());
+    }
+
+    [Theory]
     [InlineData("2620:00fe:0000::00fe", "2620:fe::fe")]
     [InlineData("2620:fe:0:0:0:0:0:fe", "2620:fe::fe")]
     [InlineData("FE80::1", "fe80::1")]

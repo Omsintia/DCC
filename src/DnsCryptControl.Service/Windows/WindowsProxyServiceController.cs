@@ -13,7 +13,7 @@ namespace DnsCryptControl.Service.Windows;
 /// with an absolute exe path (CWE-78). Runs as SYSTEM inside the helper service.
 /// </summary>
 [SupportedOSPlatform("windows")]
-public sealed class WindowsProxyServiceController : IProxyServiceController
+public sealed partial class WindowsProxyServiceController : IProxyServiceController
 {
     private readonly string _exePath;
     private readonly string _serviceName;
@@ -119,12 +119,16 @@ public sealed class WindowsProxyServiceController : IProxyServiceController
     /// Save &amp; apply (which leaves the proxy Running) made the next EnableProtection fail its
     /// Start(proxy) step with ERROR_SERVICE_ALREADY_RUNNING and roll the whole enable back —
     /// stopping the running proxy in the process (Phase 5b live-VM finding).</remarks>
-    public PlatformResult Start() => ControlAndWait(
+    public PlatformResult Start()
+    {
+        (DateTimeOffset Observed, uint Volume, ulong Index, long Offset)? anchor = null;
+        var result = ControlAndWait(
         sc =>
         {
             if (sc.Status == ServiceControllerStatus.Running) return;
             try
             {
+                if (sc.Status == ServiceControllerStatus.Stopped) anchor = CaptureLogEnd();
                 sc.Start();
             }
             catch (InvalidOperationException ex) when (IsAlreadyRunningRace(ex))
@@ -136,6 +140,10 @@ public sealed class WindowsProxyServiceController : IProxyServiceController
             }
         },
         ServiceControllerStatus.Running);
+        if (result.Success && anchor is { } position && GetRunningSinceUtc() is { } generation && generation >= position.Observed)
+            Volatile.Write(ref _logStart, new(generation, position.Volume, position.Index, position.Offset));
+        return result;
+    }
 
     private const int ErrorServiceAlreadyRunning = 1056; // winerror.h ERROR_SERVICE_ALREADY_RUNNING
     private const int ErrorServiceDoesNotExist = 1060;   // winerror.h ERROR_SERVICE_DOES_NOT_EXIST

@@ -1,8 +1,8 @@
 namespace DnsCryptControl.Core.QueryLog;
 
 /// <summary>
-/// The action dnscrypt-proxy 2.1.16 recorded for a single query, as observed live in the shipped
-/// binary's TSV query log (VM spikes 501/502). The taxonomy is deliberately closed to the actions
+/// The query action written by dnscrypt-proxy 2.1.20 PluginQueryLog.Eval.
+/// The taxonomy is deliberately closed to the actions
 /// seen in the wild plus <see cref="Forward"/> (a forwarding-rule match) and a catch-all
 /// <see cref="Other"/> so an unseen future token is classified, never fatal.
 /// </summary>
@@ -31,7 +31,7 @@ public enum QueryAction
 }
 
 /// <summary>
-/// One parsed line from the dnscrypt-proxy 2.1.16 TSV query log. Tab-separated columns, in order:
+/// One parsed line from the dnscrypt-proxy 2.1.20 TSV query log. Tab-separated columns, in order:
 /// <c>[YYYY-MM-DD HH:MM:SS]</c>, <c>client_ip</c>, <c>qname</c>, <c>qtype</c>, <c>ACTION</c>,
 /// <c>durationMs</c> (like <c>183ms</c>), <c>server</c>, <c>relay</c>. Every string field is
 /// preserved verbatim (the bracketed <see cref="Time"/> is kept as-is; use

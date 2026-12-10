@@ -73,7 +73,8 @@ public class LogsDiagnosticsViewModelTests
     {
         public string? Name { get; set; }
 
-        public string? ReadPrimaryName() => Name;
+        public DnsCryptControl.Core.Sources.ResolverListEntry? ReadPrimaryEntry() =>
+            Name is { } name ? new(name, name, "", [], [], [], true, []) : null;
     }
 
     private sealed class Harness
@@ -95,6 +96,29 @@ public class LogsDiagnosticsViewModelTests
     }
 
     // ------------------------------------------------------------------ health projection (3.1)
+
+    [Fact]
+    public async Task refresh_surfaces_a_previous_name_list_recovery_while_log_capture_is_off()
+    {
+        var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok(
+            "# DnsCryptControl startup recovery: blocked-names.txt was disabled after the engine rejected a regex on line 7. The file was preserved.\n"
+            + "# operator note\n", Sha);
+        await Assert.PropertyChangedAsync(h.Vm, nameof(h.Vm.NameListRecoveryMessage), () => h.Vm.RefreshAsync(CancellationToken.None));
+        Assert.Contains("blocked-names.txt", h.Vm.NameListRecoveryMessage, StringComparison.Ordinal);
+        Assert.Contains("line 7", h.Vm.NameListRecoveryMessage, StringComparison.Ordinal);
+        Assert.False(h.Vm.ProxyLogCaptured);
+    }
+
+    [Fact]
+    public async Task diagnostics_never_display_arbitrary_recovery_comment_contents()
+    {
+        var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok(
+            "# DnsCryptControl startup recovery: private.example and arbitrary rule text\n", Sha);
+        await h.Vm.RefreshAsync(CancellationToken.None);
+        Assert.Null(h.Vm.NameListRecoveryMessage);
+    }
 
     [Fact]
     public async Task refresh_projects_status_and_protection_intent()
@@ -137,7 +161,7 @@ public class LogsDiagnosticsViewModelTests
         await h.Vm.RefreshAsync(CancellationToken.None);
 
         Assert.Equal("a-and-a", h.Vm.ActiveResolver);
-        Assert.Contains("Active resolver: a-and-a", h.Vm.BuildDiagnosticsText());
+        Assert.Contains("Configured resolver: a-and-a", h.Vm.BuildDiagnosticsText());
     }
 
     [Fact]

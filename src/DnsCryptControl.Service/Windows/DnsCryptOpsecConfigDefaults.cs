@@ -6,7 +6,7 @@ namespace DnsCryptControl.Service.Windows;
 /// be firewall-exempted on 53 — it must instead run entirely OFF port 53:
 /// <list type="bullet">
 ///   <item><description><c>netprobe_timeout = 0</c> — disables the startup probe that otherwise sends
-///   one UDP datagram to 9.9.9.9:53 on Windows at boot.</description></item>
+///   a UDP datagram at Windows boot (by default to the first bootstrap endpoint, or 8.8.8.8:53).</description></item>
 ///   <item><description><c>ignore_system_dns = true</c> — the proxy never falls back to the NIC's
 ///   cleartext system DNS stub.</description></item>
 ///   <item><description><c>netprobe_address</c> off 53 — if netprobe is ever re-enabled, its address

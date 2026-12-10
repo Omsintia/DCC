@@ -2,8 +2,7 @@ namespace DnsCryptControl.Core.Rules;
 
 /// <summary>
 /// The write-time pattern category a name rule is classified into, mirroring dnscrypt-proxy
-/// 2.1.16's <c>PatternMatcher.Add</c>. The runtime match precedence differs (Exact → Suffix →
-/// Prefix → Substring → Glob), but for round-trip/display we only need the write-time category.
+/// 2.1.20's ordinary <c>PatternMatcher</c> and separate name-list regex directives.
 /// </summary>
 public enum NamePatternKind
 {
@@ -19,8 +18,11 @@ public enum NamePatternKind
     /// <summary>Leading <c>=</c> (e.g. <c>=exact.example.com</c>); an exact-name match.</summary>
     Exact,
 
-    /// <summary>The default: a domain suffix (e.g. <c>*.example.com</c> ≡ <c>.example.com</c> ≡ <c>example.com</c>).</summary>
+    /// <summary>The domain itself or a subdomain at a DNS label boundary.</summary>
     Suffix,
+
+    /// <summary>A blocked/allowed name-list directive compiled by the proxy's Revera engine.</summary>
+    Regex,
 }
 
 /// <summary>
@@ -31,7 +33,7 @@ public enum NamePatternKind
 /// <see cref="TrailingComment"/> carry provenance so the serializer can re-attach comments.
 /// </summary>
 /// <param name="Pattern">The raw rule pattern (preserved for display/round-trip, NOT lowercased).</param>
-/// <param name="Kind">The write-time classification per <see cref="Classify"/>.</param>
+/// <param name="Kind">An ordinary pattern classification or a name-list regex directive.</param>
 /// <param name="Schedule">The <c>@schedule</c> name (without <c>@</c>), or <see langword="null"/>.</param>
 /// <param name="RawLine">The original raw line (pre comment-strip), for provenance.</param>
 /// <param name="TrailingComment">The preserved <c>'#'…</c> inline comment, or <see langword="null"/>.</param>
@@ -45,7 +47,8 @@ public sealed record NameRule(
     /// <summary>
     /// Classifies a raw name <paramref name="pattern"/> (already comment-stripped and with any
     /// <c>@schedule</c> removed) into its <see cref="NamePatternKind"/>, replicating
-    /// dnscrypt-proxy 2.1.16's <c>PatternMatcher.Add</c> write-time order (first match wins):
+    /// dnscrypt-proxy 2.1.20's ordinary <c>PatternMatcher.Add</c> order. Name lists dispatch regex
+    /// directives separately, before comment and schedule parsing. Cloaking uses only this classifier.
     /// <list type="number">
     ///   <item><b>Glob</b> — <c>isGlobCandidate</c>: a <c>?</c> or <c>[</c> anywhere, or a <c>*</c>
     ///     that is interior (not the first and not the last character). Requires the trimmed

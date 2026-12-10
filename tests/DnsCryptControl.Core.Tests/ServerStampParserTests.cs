@@ -171,6 +171,53 @@ public class ServerStampParserTests
 
     // ------------------------------------------------------------------ adversarial
 
+    // 2.1.20 go-dnsstamps validateAddrAndHostname / stripAndValidatePort.
+    [Theory]
+    [InlineData(StampProtocol.DoH)]
+    [InlineData(StampProtocol.DoT)]
+    [InlineData(StampProtocol.DoQ)]
+    [InlineData(StampProtocol.ODoHRelay)]
+    public void TlsAddress_is_bare_and_the_hostname_supplies_the_effective_port(StampProtocol protocol)
+    {
+        Assert.False(ServerStampParser.TryParse(TlsStamp(protocol, "1.2.3.4:443", "dns.example"), out _, out _));
+        Assert.False(ServerStampParser.TryParse(TlsStamp(protocol, "[::1]:853", "dns.example"), out _, out _));
+        Assert.True(ServerStampParser.TryParse(TlsStamp(protocol, "[::1]", "dns.example:5353"), out var stamp, out _));
+        Assert.Equal("::1", stamp!.AddressIp);
+        Assert.Equal(5353, stamp.Port);
+    }
+
+    [Theory]
+    [InlineData("dns.example:")]
+    [InlineData("dns.example:65536")]
+    [InlineData("dns.example:0")]
+    [InlineData("[::1]:dns")]
+    public void Invalid_hostname_port_cannot_default_to_a_different_endpoint(string hostname)
+    {
+        foreach (var protocol in new[] { StampProtocol.DoH, StampProtocol.DoT, StampProtocol.DoQ, StampProtocol.ODoHRelay, StampProtocol.ODoHTarget })
+        {
+            Assert.False(ServerStampParser.TryParse(TlsStamp(protocol, "", hostname), out _, out var error));
+            Assert.Equal(StampParseErrorKind.InvalidPort, error.Kind);
+        }
+    }
+
+    // Each upstream constructor has a protocol-specific minimum decoded length.
+    [Fact]
+    public void Complete_fields_below_the_minimum_stamp_length_are_rejected()
+    {
+        var dnscrypt = Concat(new byte[] { 1 }, Props(0), Lp("1.2.3.4"), LpBytes(new byte[32]), Lp("x"));
+        Assert.False(ServerStampParser.TryParse(EncBytes(dnscrypt), out _, out _));
+        Assert.False(ServerStampParser.TryParse(EncBytes(Concat(new byte[] { 2 }, Props(0), Lp(""), Vlp([]), Lp(""), Lp(""))), out _, out _));
+    }
+
+    private static string TlsStamp(StampProtocol protocol, string addr, string hostname)
+    {
+        var header = Concat(new[] { (byte)protocol }, Props(0));
+        if (protocol == StampProtocol.ODoHTarget)
+            return EncBytes(Concat(header, Lp(hostname), Lp("/dns-query")));
+        var fields = Concat(header, Lp(addr), Vlp([]), Lp(hostname));
+        return EncBytes(protocol is StampProtocol.DoH or StampProtocol.ODoHRelay ? Concat(fields, Lp("/dns-query")) : fields);
+    }
+
     [Theory]
     [InlineData(null, StampParseErrorKind.NotAStamp)]
     [InlineData("", StampParseErrorKind.NotAStamp)]

@@ -22,8 +22,8 @@ namespace DnsCryptControl.Core.Stamps;
 /// <param name="Path">The URL path (DoH/ODoH), else null.</param>
 /// <param name="BootstrapIps">Bootstrap resolver IP strings (DoH/DoT/DoQ/ODoH relay), else empty.</param>
 /// <param name="MasterStrictWarning">
-/// True when the stamp is legal under the shipped dnscrypt-proxy 2.1.16 parser but would be
-/// rejected by the stricter upstream master parser (advisory — not a rejection).
+/// Compatibility field for callers displaying older stamps. The 2.1.20 parser rejects the
+/// formerly advisory port-in-address form and returns false here for accepted stamps.
 /// </param>
 public sealed record ServerStamp(
     StampProtocol Protocol,

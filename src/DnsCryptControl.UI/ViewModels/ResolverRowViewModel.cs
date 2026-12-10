@@ -14,6 +14,24 @@ namespace DnsCryptControl.UI.ViewModels;
 /// </summary>
 public sealed partial class ResolverRowViewModel : ObservableObject
 {
+    internal string? ExactPqStamp { get; init; }
+    internal bool HasMultiplePqStamps => !IsRelay && Facets.HasDnsCryptFamily && Stamps.Count > 1;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PostQuantumBadge))]
+    private Platform.PostQuantumState _pqState;
+    public string PostQuantumBadge => PqState switch
+    {
+        Platform.PostQuantumState.UsesPostQuantum => "Post-quantum",
+        Platform.PostQuantumState.ClassicOnly => "Classic",
+        Platform.PostQuantumState.OffersButNotSelected => "Prefers classic",
+        Platform.PostQuantumState.BehindRelay => "Not checked — behind relay",
+        Platform.PostQuantumState.Unreachable => "Unreachable",
+        Platform.PostQuantumState.BlockedByKillSwitch => "Blocked by kill switch",
+        Platform.PostQuantumState.NotApplicable => "—",
+        Platform.PostQuantumState.Disabled => "Post-quantum disabled",
+        Platform.PostQuantumState.NotChecked when HasMultiplePqStamps => "Not checked — multiple endpoint stamps",
+        _ => "Not checked",
+    };
     /// <summary>The prefixed name — the config identity used for picks and favorites.</summary>
     public string Name { get; }
 

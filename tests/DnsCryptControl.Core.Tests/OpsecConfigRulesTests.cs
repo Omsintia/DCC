@@ -164,11 +164,36 @@ public class OpsecConfigRulesTests
     }
 
     [Fact]
-    public void BootstrapResolvers_absent_isSafe()
+    public void BootstrapResolvers_absent_reports_the_implicit_endpoint_without_blocking_protection()
     {
         var concerns = Evaluate("netprobe_timeout = 0\nignore_system_dns = true\n");
 
+        var implicitEndpoint = Assert.Single(concerns, c => c.RuleId == OpsecConfigRules.BootstrapResolverOn53RuleId);
+        Assert.Equal(OpsecConcernSeverity.Advisory, implicitEndpoint.Severity);
+        Assert.Contains("8.8.8.8:53", implicitEndpoint.Message);
+    }
+
+    [Theory]
+    [InlineData("", "fallback_resolvers = ['127.0.0.1:53']", "8.8.8.8:53", true)]
+    [InlineData("bootstrap_resolvers = []", "fallback_resolvers = ['192.0.2.4:53']", "192.0.2.4:53", false)]
+    [InlineData("bootstrap_resolvers = ['192.0.2.10:53']", "fallback_resolvers = ['192.0.2.4:53']", "192.0.2.10:53", false)]
+    public void Effective_bootstrap_and_implicit_probe_follow_the_tagged_loader(
+        string modern, string legacy, string endpoint, bool advisoryOnly)
+    {
+        var concerns = Evaluate($"netprobe_timeout = 60\nignore_system_dns = true\n{modern}\n{legacy}\n");
+        var bootstrap = Assert.Single(concerns, c => c.RuleId == OpsecConfigRules.BootstrapResolverOn53RuleId);
+        Assert.Equal(advisoryOnly ? OpsecConcernSeverity.Advisory : OpsecConcernSeverity.KillSwitchCritical, bootstrap.Severity);
+        Assert.Contains(endpoint, bootstrap.Message);
+        var probe = Assert.Single(concerns, c => c.RuleId == OpsecConfigRules.NetprobeAddressOn53RuleId);
+        Assert.Contains(endpoint, probe.Message);
+    }
+
+    [Fact]
+    public void Empty_bootstrap_uses_the_compiled_probe_fallback_but_has_no_bootstrap_servers()
+    {
+        var concerns = Evaluate("netprobe_timeout = 60\nignore_system_dns = true\nbootstrap_resolvers = []\nnetprobe_address = ''");
         Assert.DoesNotContain(concerns, c => c.RuleId == OpsecConfigRules.BootstrapResolverOn53RuleId);
+        Assert.Contains("8.8.8.8:53", Assert.Single(concerns, c => c.RuleId == OpsecConfigRules.NetprobeAddressOn53RuleId).Message);
     }
 
     [Fact]
@@ -289,6 +314,28 @@ public class OpsecConfigRulesTests
 
     // ---------------------------------------------------------------- NetprobeAddressOn53
 
+    [Theory]
+    [InlineData("9.9.9.9:53, [::1]:9", "9.9.9.9:53")]
+    [InlineData("127.0.0.1:53, [2001:db8::2]:53 , 192.0.2.1:9", "[2001:db8::2]:53")]
+    [InlineData(" , 192.0.2.1:9, 9.9.9.9:53  ", "9.9.9.9:53")]
+    [InlineData("192.0.2.1:53, 192.0.2.2:53", "192.0.2.1:53")]
+    public void NetprobeAddress_list_namesTheFirstRemoteDnsEndpoint(string endpoints, string expected)
+    {
+        var concerns = Evaluate(SafeToml + $"netprobe_address = '{endpoints}'\n");
+
+        var concern = Assert.Single(concerns, c => c.RuleId == OpsecConfigRules.NetprobeAddressOn53RuleId);
+        Assert.Equal(OpsecConcernSeverity.Advisory, concern.Severity);
+        Assert.Contains($"'{expected}'", concern.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NetprobeAddress_list_withOnlyLoopbackDnsAndRemoteOtherPorts_isExempt()
+    {
+        var concerns = Evaluate(SafeToml + "netprobe_address = '192.0.2.1:9, 127.0.0.1:53, [::1]:53'\n");
+
+        Assert.DoesNotContain(concerns, c => c.RuleId == OpsecConfigRules.NetprobeAddressOn53RuleId);
+    }
+
     [Fact]
     public void NetprobeAddress_onPort53_isAdvisory()
     {
@@ -345,6 +392,7 @@ public class OpsecConfigRulesTests
         var toml =
             "netprobe_timeout = 60\n" +          // KillSwitchCritical
             "ignore_system_dns = true\n" +
+            "bootstrap_resolvers = ['127.0.0.1:53']\n" +
             "listen_addresses = ['0.0.0.0:5353']\n" + // ProtectionCritical
             "netprobe_address = '9.9.9.9:53'\n";      // Advisory
 

@@ -3,19 +3,14 @@
 Phase 6 formalizes DnsCryptControl's code signing into a repeatable **release** step, decoupled from the
 throwaway-VM dev script. It is **self-signed** (zero cost) and **SHA-256**.
 
-## What the signature does (and doesn't)
+## What the release signature does
 
-A code-signing certificate does two unrelated jobs here:
-
-1. **The security-critical job — the helper↔UI trust gate — needs NO public CA.** The LocalSystem helper
-   only accepts commands from a UI whose Authenticode signer thumbprint is on its allow-list
-   (`SignerAllowList` + `WinVerifyTrustCallerVerifier`). A self-signed cert does this with **identical
-   cryptographic strength** to a paid one.
-2. **The cosmetic job — clearing the SmartScreen "unknown publisher" banner — is the only thing money
-   buys, and it stays DEFERRED.** A self-signed cert does *not* clear it. The plan: ship self-signed now;
-   once the repo is public, apply to **[SignPath Foundation](https://signpath.org/)** (free Authenticode
-   signing for accepted open-source projects) to clear SmartScreen at $0. Until then, downloaders see the
-   "unknown publisher" prompt on first launch — a cosmetic warning, not a functional problem.
+The LocalSystem helper checks the UI's Authenticode signature and requires a
+signer thumbprint on its allow-list (`SignerAllowList` and
+`WinVerifyTrustCallerVerifier`). The MSI uses the same self-signed release
+certificate and adds it to the machine's Trusted Root and Trusted Publishers
+stores during installation. A clean Windows machine may show a publisher or
+SmartScreen warning when opening the downloaded MSI.
 
 The private key lives only on the maintainer's machine (`Cert:\CurrentUser\My`, DPAPI-protected). Only the
 **public** cert (`DnsCryptControl-Release.cer`) and its `DnsCryptControl-Release.thumbprint.txt` are
@@ -44,47 +39,56 @@ pwsh tools/signing/build-release.ps1
 pwsh tools/signing/verify-release.ps1 -Path tools/signing/release
 ```
 
-`build-release.ps1` publishes the helper + UI, SHA-256-signs both exes, copies the public `.cer`, and
-writes `SHA256SUMS`. It asserts each exe is signed by the exact release cert; a `Status` of
-`UnknownError` just means the self-signed cert isn't chain-trusted on the build machine (the signature is
-complete and becomes `Valid` wherever the cert is trusted). Useful switches: `-FrameworkDependent` (fast,
-needs .NET 8 on the target), `-Runtime`, `-FromWorkingTree`, `-TimestampUrl`.
+`build-release.ps1` publishes the UI and helper, signs both apphosts and the
+managed UI entry DLL with SHA-256, copies the public `.cer`, and writes
+`SHA256SUMS` for the publish directory. Useful switches include
+`-FrameworkDependent` (requires .NET 10 on the target), `-Runtime`,
+`-FromWorkingTree`, and `-TimestampUrl`.
 
-> Scope: this step signs **our** two exes and writes `SHA256SUMS`. Bundling `dnscrypt-proxy.exe` (kept
-> vendor-signed), the configs, and building the installer is the **packaging** step, which reuses
-> `make-sha256sums.ps1` over the final artifact.
+The [packaging step](../packaging/README.md#build-a-release-msi) builds the
+Easy Crypt proxy from the hash-pinned upstream dnscrypt-proxy 2.1.21 source
+and the local Easy Crypt patch. It bundles that proxy and the default
+configuration, signs the MSI, and writes SHA-256 checksums for the MSI and
+standalone public certificate.
 
-## Verify a download (user)
+## Verify the MSI download
 
-Every release ships `SHA256SUMS` and `DnsCryptControl-Release.cer`.
+Download the MSI and its `SHA256SUMS` from the same GitHub release. In
+PowerShell, use the downloaded filename in place of `DnsCryptControl-x.y.z.msi`.
 
 ```powershell
-# 1. Integrity + signer check in one go:
-pwsh tools/signing/verify-release.ps1 -Path <extracted-release-dir>
-
-# ...or by hand:
-#   Get-FileHash .\ui\DnsCryptControl.UI.exe -Algorithm SHA256      # compare to SHA256SUMS
-#   Get-AuthenticodeSignature .\ui\DnsCryptControl.UI.exe           # SignerCertificate.Thumbprint == the published one
+$msi = '.\DnsCryptControl-x.y.z.msi'
+Get-FileHash -LiteralPath $msi -Algorithm SHA256
+$signature = Get-AuthenticodeSignature -LiteralPath $msi
+$signature.Status
+$signature.StatusMessage
+$signature.SignerCertificate.Thumbprint
 ```
 
-To make the signature read **Valid** on your machine (and silence the "unknown publisher" prompt yourself),
-import the public cert into your Trusted Root + Trusted Publishers. The installer does this for you.
+Compare the hash against the line for the MSI in `SHA256SUMS` and compare
+the signer's thumbprint against the published release signer. Windows may
+report an untrusted certificate chain on a machine that has yet to trust the
+self-signed certificate. If either value differs or Windows reports a
+signature error other than an untrusted chain, get a fresh copy from the
+release page before opening the installer.
+[Published signer thumbprint](DnsCryptControl-Release.thumbprint.txt)
+
+The MSI imports its bundled release certificate during setup. The earlier
+maintainer example for `verify-release.ps1` checks the application publish
+directory with its own manifest.
 
 ## What this protects — and what packaging must add
 
-- **The exe Authenticode signature** binds each shipped `.exe` to your release key: a rogue process can't
-  impersonate the signed UI to the helper (it can't reproduce your signature), and a tampered `.exe` fails
-  verification. This is the real helper↔UI trust gate.
+- **Authenticode** binds the MSI, the two apphosts, and the managed UI entry
+  DLL to the release key. The helper verifies the caller's signed UI images.
 - **`SHA256SUMS` is not itself cryptographically signed** (we chose plain SHA256SUMS); its origin trust comes
   from GitHub (HTTPS + the release page). `verify-release.ps1` treats the manifest as an **exact whitelist** —
   every shipped file must be listed and the manifest may not be empty — so a shrunk or planted manifest
   **fails** rather than passing vacuously.
-- **Managed DLLs are not individually signed** (a signed .NET apphost `.exe` loads unsigned `*.dll`; the CLR
-  does not Authenticode-check them at load). At-rest integrity of the app's real code therefore relies on a
-  write-protected install directory. **Packaging must install to a protected location (e.g. Program Files,
-  admin-only)** and import the `.cer` into the machine trust stores so the caller-gate reads `Valid`. A future
-  hardening is a single-file publish (`PublishSingleFile=true`) so the managed code is embedded in the one
-  signed `.exe` — deferred to packaging (needs a full GUI/VM test).
+- **The protected install directory** keeps the app binaries and their
+  dependencies writable only by trusted administrators and system accounts.
+  The MSI adds the release certificate to the machine trust stores for
+  the caller check.
 - **Signatures are not timestamped by default** (`-TimestampUrl` countersigns): they become invalid when the
   10-year cert expires, which also breaks the caller-gate — re-cut releases before then, or timestamp.
 

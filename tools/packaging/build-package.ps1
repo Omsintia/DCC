@@ -1,12 +1,12 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-  Build the signed DnsCryptControl MSI end-to-end: signed publishes (build-release) + pinned proxy
-  (get-proxy) + generated installed-binary.json -> WiX -> sign the MSI -> SHA256SUMS over dist/.
+  Build the signed DnsCryptControl MSI: signed publishes, the pinned Easy Crypt proxy build,
+  installed-binary.json, WiX, and SHA256SUMS over dist/.
 
 .PARAMETER Version            Product version (MSI ProductVersion). Default 1.0.0.
 .PARAMETER Subject            Signing cert subject. Default 'CN=DnsCryptControl'.
-.PARAMETER FrameworkDependent Forward to build-release (fast; needs .NET 8 on the target) instead of self-contained.
+.PARAMETER FrameworkDependent Forward to build-release (fast; needs .NET 10 on the target) instead of self-contained.
 .PARAMETER SkipBuildRelease   Reuse an existing tools/signing/release/ instead of rebuilding + re-signing.
 #>
 [CmdletBinding()]
@@ -63,10 +63,26 @@ if (-not $SkipBuildRelease) {
 $uiDir     = Join-Path $releaseDir 'ui'
 $helperDir = Join-Path $releaseDir 'helper'
 foreach ($d in @($uiDir, $helperDir)) { if (-not (Test-Path $d)) { throw "missing publish: $d (run without -SkipBuildRelease)" } }
+if ($SkipBuildRelease) {
+    & (Join-Path $signingDir 'verify-release.ps1') -Path $releaseDir
+    if ($LASTEXITCODE -ne 0) { throw 'The reused application publish did not pass release verification.' }
+    $sourceTree = (& git -C $repoRoot rev-parse 'HEAD^{tree}') | Select-Object -Last 1
+    $publishTreePath = Join-Path $releaseDir 'source-tree.txt'
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $publishTreePath -PathType Leaf) -or
+        [IO.File]::ReadAllText($publishTreePath).Trim() -cne $sourceTree) {
+        throw 'The reused signed application publish does not match the current release source tree.'
+    }
+}
 
 # Positively confirm the packaged helper actually CONTAINS the teardown branch (defence-in-depth vs the git
 # guard): its absence would make the MSI's --teardown fail-safe a silent no-op.
 $helperDll = Join-Path $helperDir 'DnsCryptControl.Service.dll'
+$uiDll = Join-Path $uiDir 'DnsCryptControl.UI.dll'
+if (!(Test-Path -LiteralPath $helperDll -PathType Leaf) -or !(Test-Path -LiteralPath $uiDll -PathType Leaf) -or
+    !([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($helperDll)).Contains('EasyCryptRouteProbe')) -or
+    !([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($uiDll)).Contains('EasyCryptService'))) {
+    throw 'The application publish lacks one or more Easy Crypt components.'
+}
 if (Test-Path $helperDll) {
     $b = [IO.File]::ReadAllBytes($helperDll)
     if (-not ([Text.Encoding]::Unicode.GetString($b).Contains('UninstallTeardown'))) {
@@ -75,14 +91,18 @@ if (Test-Path $helperDll) {
 }
 
 # --- 2. Pinned proxy + generated installed-binary.json ---------------------------------------------
-$proxyExe = & (Join-Path $pkgDir 'get-proxy.ps1') | Select-Object -Last 1
-if (-not (Test-Path $proxyExe)) { throw "get-proxy did not produce an exe" }
+$proxyExe = Join-Path $cacheDir ('dnscrypt-proxy-easy-crypt-' + [guid]::NewGuid().ToString('N') + '.exe')
+New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+& (Join-Path $pkgDir 'easy-crypt-proxy\build.ps1') -OutputPath $proxyExe
+if (-not (Test-Path -LiteralPath $proxyExe -PathType Leaf)) { throw 'The Easy Crypt proxy build did not produce an executable.' }
+$capability = & $proxyExe '-easy-crypt-capability'
+if ($LASTEXITCODE -ne 0 -or $capability -cne 'easy-crypt-v1') { throw 'The proxy does not support the Easy Crypt policy.' }
 $sha = (Get-FileHash -LiteralPath $proxyExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $installedUtc = (Get-Date).ToUniversalTime().ToString('o')
 $binJson = Join-Path $cacheDir 'installed-binary.json'
 # Exact camelCase keys + LOWERCASE hash that BinaryIntegrityGate compares.
-# The "2.1.16" tag literal mirrors get-proxy.ps1's $Tag pin - bump both together when upgrading the proxy.
-"{`r`n  `"sha256Hex`": `"$sha`",`r`n  `"tag`": `"2.1.16`",`r`n  `"installedUtc`": `"$installedUtc`"`r`n}" |
+# Identify this build as the policy-aware engine at the helper launch gate.
+"{`r`n  `"sha256Hex`": `"$sha`",`r`n  `"tag`": `"2.1.21-easy-crypt.1`",`r`n  `"installedUtc`": `"$installedUtc`"`r`n}" |
     Set-Content -LiteralPath $binJson -Encoding ASCII
 Write-Host "installed-binary.json sha256Hex=$sha" -ForegroundColor DarkGreen
 
@@ -90,15 +110,18 @@ Write-Host "installed-binary.json sha256Hex=$sha" -ForegroundColor DarkGreen
 if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 $msi = Join-Path $distDir "DnsCryptControl-$Version.msi"
+$bootstrap = Join-Path $cacheDir 'DccInstallerBootstrap.exe'
+& (Join-Path $pkgDir 'build-bootstrap.ps1') -OutputPath $bootstrap -CertificatePath $cer -ManifestPath $binJson
 Invoke-Native -Title "WiX build -> $msi" -Exe $dotnet -Arguments @(
     'wix', 'build', $wxs, '-ext', 'WixToolset.Util.wixext', '-ext', 'WixToolset.UI.wixext',
     '-arch', 'x64', '-pdbtype', 'none',
     '-d', "Version=$Version", '-d', "UiDir=$uiDir", '-d', "HelperDir=$helperDir", '-d', "ProxyExe=$proxyExe",
     '-d', "CerFile=$cer", '-d', "TomlFile=$(Join-Path $pkgDir 'assets\dnscrypt-proxy.toml')",
     '-d', "LicenseRtf=$(Join-Path $pkgDir 'assets\license.rtf')",
+    '-d', "ThirdPartyNotices=$(Join-Path $repoRoot 'THIRD-PARTY-NOTICES.md')",
     '-d', "DialogBmp=$(Join-Path $pkgDir 'assets\WixUIDialogBmp.bmp')",
     '-d', "BannerBmp=$(Join-Path $pkgDir 'assets\WixUIBannerBmp.bmp')",
-    '-d', "BinaryJson=$binJson", '-d', "ScriptsDir=$pkgDir", '-o', $msi)
+    '-d', "BinaryJson=$binJson", '-d', "ScriptsDir=$pkgDir", '-d', "BootstrapExe=$bootstrap", '-o', $msi)
 
 # --- 4. Sign the MSI -------------------------------------------------------------------------------
 $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |

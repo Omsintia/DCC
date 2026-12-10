@@ -266,6 +266,8 @@ public partial class ConfigurationViewModel : ObservableObject, IDisposable
             CancelValidationSession();
             _doc = doc;
             BaseSha256 = load.Sha256;
+            _editorOperation = null;
+            _submittedEditorText = null;
             Sections = sections;
             SetRawTextInternal(load.Text!);
             IsDirty = false;
@@ -733,6 +735,8 @@ public partial class ConfigurationViewModel : ObservableObject, IDisposable
     /// destroy the newer edit, and a forced clean state would orphan it.</summary>
     private async Task ApplySaveOutcomeAsync(ConfigSaveOutcome outcome, string candidate)
     {
+        _editorOperation = outcome.OperationId;
+        _submittedEditorText = outcome.OperationId.HasValue ? candidate : null;
         // Belt and suspenders: the view disables the editors while IsBusy, but a
         // keystroke can land before the disable renders, and the VM seam has no view
         // in tests. Reading RawText off the UI thread here is stable — edits are
@@ -749,6 +753,7 @@ public partial class ConfigurationViewModel : ObservableObject, IDisposable
                     _ui.Post(() =>
                     {
                         ProxyRejectedMessage = null; // the save WAS applied — its defined exit
+                        BaseSha256 = outcome.BaseSha256 ?? BaseSha256;
                         SaveNotice = "Configuration saved and applied — an edit made during the save is still unsaved.";
                     });
                     break;
@@ -808,6 +813,15 @@ public partial class ConfigurationViewModel : ObservableObject, IDisposable
 
                 _ui.Post(() => ProxyRejectedMessage = outcome.Message
                     ?? "new config rejected by proxy — Revert or re-edit");
+                break;
+
+            case ConfigSaveOutcomeKind.Restored:
+            case ConfigSaveOutcomeKind.RestoredUnverified:
+                _ui.Post(() =>
+                {
+                    BaseSha256 = outcome.BaseSha256 ?? BaseSha256;
+                    SaveError = outcome.Message ?? "The helper restored the previous configuration. Your edits are still unsaved.";
+                });
                 break;
 
             case ConfigSaveOutcomeKind.Rejected:

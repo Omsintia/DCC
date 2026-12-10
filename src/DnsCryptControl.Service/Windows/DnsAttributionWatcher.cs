@@ -27,9 +27,9 @@ namespace DnsCryptControl.Service.Windows;
 ///    polling window can be replayed to the NEXT session's <c>GetSince(0)</c> (which may be a
 ///    different user's).
 ///  - The subscription must NOT run when nobody is reading: <see cref="GetSince"/> doubles as the
-///    demand signal (Touch), starting the session on first poll, and an idle timer STOPS it after
-///    <see cref="IdleStopAfter"/> without polls. The UI only polls while the user has consented to
-///    query logging, so machine-wide DNS observation runs exactly for the consented window.
+///    demand signal, starting the session on first poll, and an idle timer STOPS it after
+///    <see cref="IdleStopAfter"/> without polls. The helper also requires query logging to be enabled
+///    in the saved configuration and immediately tears down capture when logging is disabled.
 ///  - Process names are resolved AT CAPTURE (PIDs are reused — a later lookup could name the
 ///    wrong process), memoized per-PID in a small bounded cache that is cleared with the session
 ///    and whose entries are re-resolved past <see cref="NameCacheMaxAge"/>, so a recycled PID can
@@ -38,7 +38,7 @@ namespace DnsCryptControl.Service.Windows;
 /// LIFECYCLE DISCIPLINE (mirrors <see cref="NetworkChangeWatcher"/>, the in-repo template for a
 /// long-lived native watcher): <c>Source.Process()</c> BLOCKS, so it runs on a dedicated
 /// background thread; teardown stops+disposes the session UNDER the lock (see
-/// <see cref="StopSession"/> — the session name is machine-global, so an out-of-lock stop races a
+/// <see cref="StopSessionLocked"/> — the session name is machine-global, so an out-of-lock stop races a
 /// concurrent restart) and joins the thread OUTSIDE it; the ETW callback
 /// never lets an exception escape (a throw across the ETW dispatch would take down the SYSTEM
 /// helper) — faults are swallowed and counted. <see cref="IHostedService.StartAsync"/> is
@@ -83,11 +83,14 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
     private readonly bool _startEtw;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _gate = new();
-    private readonly object _nameCacheGate = new();
+    private readonly object _captureGate = new();
     private readonly Dictionary<int, CachedName> _nameCache = new();
 
     private DateTimeOffset _lastPoll;
+    private bool _captureEnabled;
     private bool _sessionRequested;
+    private long _nextGeneration;
+    private long? _captureGeneration;
     private TraceEventSession? _session;
     private Thread? _processThread;
     private Timer? _idleTimer;
@@ -96,7 +99,7 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
 
     /// <summary>Production ctor: real clock + the ETW arm enabled.</summary>
     public DnsAttributionWatcher(ILogger<DnsAttributionWatcher> logger)
-        : this(logger, startEtw: true, clock: null)
+        : this(logger, startEtw: true, captureEnabled: false)
     {
     }
 
@@ -107,12 +110,14 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
     /// neither the ETW session nor the idle Timer is created; tests drive <see cref="CheckIdle"/>
     /// directly.</summary>
     internal DnsAttributionWatcher(
-        ILogger<DnsAttributionWatcher> logger, bool startEtw, Func<DateTimeOffset>? clock = null)
+        ILogger<DnsAttributionWatcher> logger, bool startEtw, Func<DateTimeOffset>? clock = null,
+        bool captureEnabled = true)
     {
         ArgumentNullException.ThrowIfNull(logger);
         _logger = logger;
         _startEtw = startEtw;
         _clock = clock ?? (static () => DateTimeOffset.UtcNow);
+        _captureEnabled = captureEnabled;
     }
 
     /// <summary>True while the demand gate considers the capture "on" (a poll arrived and the idle
@@ -137,8 +142,27 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
     /// <inheritdoc/>
     public DnsAttributionSnapshot GetSince(long afterSeq)
     {
-        Touch();
-        return _ring.GetSince(afterSeq);
+        lock (_gate)
+        {
+            if (!_disposed && _captureEnabled)
+            {
+                _lastPoll = _clock();
+                if (!_sessionRequested)
+                {
+                    _sessionRequested = true;
+                    var generation = ++_nextGeneration;
+                    lock (_captureGate)
+                    {
+                        _captureGeneration = generation;
+                    }
+                    if (_startEtw)
+                    {
+                        StartEtwSessionLocked(generation);
+                    }
+                }
+            }
+            return _ring.GetSince(afterSeq);
+        }
     }
 
     /// <summary>Deliberately a no-op: the ETW session is DEMAND-gated (first <see cref="GetSince"/>
@@ -149,36 +173,25 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
 
     /// <summary>Host shutdown: unconditionally stop the session, join the processing thread
     /// briefly, and drop the captured ring + name memo (capture AND retention end with the
-    /// session) — see <see cref="StopSession"/> for the teardown discipline.</summary>
+    /// session).</summary>
     public Task StopAsync(CancellationToken cancellationToken)
     {
-        StopSession(onlyIfIdle: false);
+        Dispose();
         return Task.CompletedTask;
     }
 
-    /// <summary>The demand signal: records the poll time and starts the ETW session if it is not
-    /// running. Called from the pipe-dispatch thread on every GetDnsAttributions request.</summary>
-    private void Touch()
+    /// <summary>Applies the helper's saved query-logging state. A disabled configuration makes
+    /// pending polls harmless and clears attribution before the config operation returns.</summary>
+    internal void SetCaptureEnabled(bool enabled)
     {
-        var needStart = false;
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || _captureEnabled == enabled) return;
+            _captureEnabled = enabled;
+            if (!enabled)
             {
-                return;
+                StopSessionLocked();
             }
-
-            _lastPoll = _clock();
-            if (!_sessionRequested)
-            {
-                _sessionRequested = true;
-                needStart = true;
-            }
-        }
-
-        if (needStart)
-        {
-            StartEtwSession();
         }
     }
 
@@ -190,7 +203,15 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
     {
         try
         {
-            StopSession(onlyIfIdle: true);
+            Thread? thread = null;
+            lock (_gate)
+            {
+                if (_sessionRequested && _clock() - _lastPoll >= IdleStopAfter)
+                {
+                    thread = StopSessionLocked();
+                }
+            }
+            thread?.Join(TimeSpan.FromSeconds(2));
         }
         catch (Exception ex)
         {
@@ -198,150 +219,67 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
         }
     }
 
-    /// <summary>Builds and publishes the ETW session + processing thread + idle timer. Everything
-    /// is constructed OUTSIDE the lock, then published under it only if the watcher still wants a
-    /// session (a shutdown may have raced the first poll) — otherwise the freshly built resources
-    /// are disposed unpublished. On failure (ETW unavailable, access denied outside LocalSystem)
-    /// the demand flag is reset so the next poll simply retries: attribution silently degrades to
-    /// "unknown" in the UI rather than faulting the helper.</summary>
-    private void StartEtwSession()
+    // The native session name is machine-wide. Serialize construction and cleanup so an older
+    // start or stop cannot take over a newer collector with the same name.
+    private void StartEtwSessionLocked(long generation)
     {
-        if (!_startEtw)
-        {
-            return; // test configuration: the gating flag is the whole observable behaviour.
-        }
-
-        TraceEventSession? session = null;
-        Timer? timer = null;
         try
         {
-            // Creating with a fixed name takes over (stops) any orphaned same-named session left
-            // by a crashed helper, so at most one collector ever exists.
-            session = new TraceEventSession(SessionName);
+            var session = new TraceEventSession(SessionName);
+            _session = session;
             session.EnableProvider(DnsClientProviderName, TraceEventLevel.Informational);
-            session.Source.Dynamic.All += OnDnsEvent;
+            session.Source.Dynamic.All += data => OnDnsEvent(data, generation);
 
-            // Source.Process() BLOCKS until the session stops — dedicated background thread.
-            var localSession = session;
-            var thread = new Thread(() => RunEtwProcessing(localSession))
+            var thread = new Thread(() => RunEtwProcessing(session))
             {
                 IsBackground = true,
                 Name = "DnsAttributionEtw",
             };
-            timer = new Timer(_ => CheckIdle(), null, IdleCheckPeriod, IdleCheckPeriod);
-
-            lock (_gate)
-            {
-                if (_sessionRequested && !_disposed && _session is null)
-                {
-                    _session = session;
-                    _processThread = thread;
-                    _idleTimer = timer;
-                    thread.Start();
-                    return;
-                }
-
-                // Lost the race with a shutdown/stop — dispose the unpublished resources WHILE
-                // STILL HOLDING the gate (same stop-by-name hazard as StopSession: Dispose stops
-                // the machine-global session NAME, so doing it after releasing the lock could kill
-                // a same-named session a re-raced Touch had just published; in-lock, any such Touch
-                // can only create its session after this dispose completes).
-                timer.Dispose();
-                session.Dispose();
-            }
+            _idleTimer = new Timer(_ => CheckIdle(), null, IdleCheckPeriod, IdleCheckPeriod);
+            thread.Start();
+            _processThread = thread;
         }
         catch (Exception ex)
         {
             Log.SessionStartFailed(_logger, ex);
-            timer?.Dispose();
-            lock (_gate)
-            {
-                if (session is not null)
-                {
-                    // The half-built session's NAME may already have been taken over by a newer
-                    // session (a stop+re-touch raced our failing start): if one is published,
-                    // a stop-by-name Dispose here would kill IT, so only stop when no newer
-                    // session exists — otherwise just release the managed handles.
-                    session.StopOnDispose = _session is null;
-                    session.Dispose();
-                }
-
-                if (_session is null)
-                {
-                    _sessionRequested = false; // let the next poll retry instead of wedging "on".
-                }
-            }
+            StopSessionLocked();
         }
     }
 
-    /// <summary>Stops the session: the idle deadline is checked atomically with the teardown (when
-    /// <paramref name="onlyIfIdle"/>, so a concurrent poll that just re-touched can never have its
-    /// fresh session torn down), and the session Stop()+Dispose runs WHILE STILL HOLDING
-    /// <c>_gate</c>. That is deliberate: <see cref="TraceEventSession"/> stops BY NAME
-    /// (machine-global), so stopping outside the lock races a concurrent <see cref="Touch"/> —
-    /// the Touch could publish a NEW same-named session in the window before our late Stop(),
-    /// which would then kill it, wedging attribution (<c>_sessionRequested</c> true with a dead
-    /// session). Under the lock the Touch instead blocks until teardown finishes and then starts
-    /// a fresh session. Holding <c>_gate</c> across the stop is safe: Stop() is a fast ETW
-    /// control op, and the pump/callback threads never take <c>_gate</c> (verified:
-    /// <see cref="RunEtwProcessing"/> → <see cref="OnDnsEvent"/> → <see cref="HandleQueryEvent"/>
-    /// touch only the ring's own lock and <c>_nameCacheGate</c>) — no deadlock. Only the thread
-    /// JOIN (a real blocking wait) stays outside the lock.</summary>
-    private void StopSession(bool onlyIfIdle)
+    // A callback only takes _captureGate. Invalidate its generation and clear shared data before
+    // stopping the native collector. Any pump join is done by the caller, outside _gate.
+    private Thread? StopSessionLocked()
     {
-        Thread? thread;
-        lock (_gate)
+        _sessionRequested = false;
+        lock (_captureGate)
         {
-            if (!_sessionRequested)
-            {
-                return;
-            }
-
-            if (onlyIfIdle && _clock() - _lastPoll < IdleStopAfter)
-            {
-                return;
-            }
-
-            _sessionRequested = false;
-            var session = _session;
-            _session = null;
-            thread = _processThread;
-            _processThread = null;
-            _idleTimer?.Dispose();
-            _idleTimer = null;
-
-            if (session is not null)
-            {
-                try
-                {
-                    session.Stop(); // makes Source.Process() return, ending the processing thread.
-                }
-                catch (Exception ex)
-                {
-                    Log.SessionStopFailed(_logger, ex);
-                }
-
-                session.Dispose();
-            }
-        }
-
-        // Brief join for deterministic teardown (mirrors NetworkChangeWatcher's shutdown ordering);
-        // IsBackground means a wedged ETW thread still cannot block process exit.
-        thread?.Join(TimeSpan.FromSeconds(2));
-
-        // Retention ends with the session (the privacy contract): drop the captured browsing
-        // history so it can never be replayed to the NEXT session's GetSince(0) — possibly another
-        // user's. Cleared AFTER the join so a late pump callback cannot repopulate it; the seq
-        // counter is preserved so an in-flight poller's cursor stays valid. A Touch that raced in
-        // after the lock released may already be capturing for a fresh session — this wipe can then
-        // drop a few of ITS first records, which errs in the safe (over-clearing) direction.
-        _ring.Clear();
-
-        // PID-name memos die with the session too: after a gap, the same PID may be a different process.
-        lock (_nameCacheGate)
-        {
+            _captureGeneration = null;
+            _ring.Clear();
             _nameCache.Clear();
         }
+
+        var session = _session;
+        _session = null;
+        var thread = _processThread;
+        _processThread = null;
+        _idleTimer?.Dispose();
+        _idleTimer = null;
+
+        if (session is not null)
+        {
+            try
+            {
+                using (session)
+                {
+                    session.Stop();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.SessionStopFailed(_logger, ex);
+            }
+        }
+        return thread;
     }
 
     /// <summary>The blocking ETW pump. Any fault here (session torn down mid-dispatch, provider
@@ -362,7 +300,7 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
     /// <summary>ETW callback (the collector's thread). Filters to event 3006, extracts the header
     /// PID + payload QueryName, and pushes into the ring. MUST NEVER THROW across the ETW
     /// dispatch — fully wrapped; faults are swallowed and counted.</summary>
-    private void OnDnsEvent(TraceEvent data)
+    private void OnDnsEvent(TraceEvent data, long generation)
     {
         try
         {
@@ -383,7 +321,8 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
             // "a row's own lookup is stamped before the row appeared" (it only looks a few hundred ms
             // forward of a row); a receipt-time stamp would break that and leave genuine matches
             // honest-but-wrongly "unknown".
-            HandleQueryEvent(data.ProcessID, queryName, new DateTimeOffset(data.TimeStamp.ToUniversalTime(), TimeSpan.Zero));
+            HandleQueryEvent(generation, data.ProcessID, queryName,
+                new DateTimeOffset(data.TimeStamp.ToUniversalTime(), TimeSpan.Zero));
         }
         catch (Exception)
         {
@@ -402,13 +341,28 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
     /// the process name NOW (PID reuse makes a deferred lookup wrong) and appends to the ring.</summary>
     /// <param name="eventTimeUtc">When the lookup happened (the ETW event's timestamp, UTC); null =
     /// unknown, stamp with receipt time.</param>
-    internal void HandleQueryEvent(int processId, string queryName, DateTimeOffset? eventTimeUtc = null)
+    internal void HandleQueryEvent(int processId, string queryName, DateTimeOffset? eventTimeUtc = null) =>
+        HandleQueryEvent(CaptureGeneration, processId, queryName, eventTimeUtc);
+
+    internal long? CaptureGeneration
     {
-        var receipt = _clock();
-        var stamp = eventTimeUtc is { } evt && evt >= receipt - MaxPlausibleEventLag && evt <= receipt + TimeSpan.FromSeconds(2)
-            ? evt
-            : receipt;
-        _ring.Add(stamp.ToUnixTimeMilliseconds(), processId, queryName, ResolveProcessName(processId));
+        get
+        {
+            lock (_captureGate) return _captureGeneration;
+        }
+    }
+
+    internal void HandleQueryEvent(long? generation, int processId, string queryName, DateTimeOffset? eventTimeUtc = null)
+    {
+        lock (_captureGate)
+        {
+            if (generation is null || generation != _captureGeneration) return;
+            var receipt = _clock();
+            var stamp = eventTimeUtc is { } evt && evt >= receipt - MaxPlausibleEventLag && evt <= receipt + TimeSpan.FromSeconds(2)
+                ? evt
+                : receipt;
+            _ring.Add(stamp.ToUnixTimeMilliseconds(), processId, queryName, ResolveProcessName(processId));
+        }
     }
 
     /// <summary>Per-PID name memo: resolving via <see cref="Process.GetProcessById"/> on every
@@ -422,13 +376,10 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
     private string? ResolveProcessName(int processId)
     {
         var now = _clock();
-        lock (_nameCacheGate)
+        if (_nameCache.TryGetValue(processId, out var cached)
+            && now - cached.ResolvedAt <= NameCacheMaxAge)
         {
-            if (_nameCache.TryGetValue(processId, out var cached)
-                && now - cached.ResolvedAt <= NameCacheMaxAge)
-            {
-                return cached.Name;
-            }
+            return cached.Name;
         }
 
         string? name;
@@ -446,16 +397,12 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
             name = null; // exited between the lookup and the name read.
         }
 
-        lock (_nameCacheGate)
+        if (_nameCache.Count >= NameCacheCapacity)
         {
-            if (_nameCache.Count >= NameCacheCapacity)
-            {
-                _nameCache.Clear();
-            }
-
-            _nameCache[processId] = new CachedName(name, now);
+            _nameCache.Clear();
         }
 
+        _nameCache[processId] = new CachedName(name, now);
         return name;
     }
 
@@ -465,6 +412,7 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
 
     public void Dispose()
     {
+        Thread? thread;
         lock (_gate)
         {
             if (_disposed)
@@ -473,10 +421,10 @@ internal sealed class DnsAttributionWatcher : IHostedService, IDisposable, IDnsA
             }
 
             _disposed = true;
+            thread = StopSessionLocked();
         }
 
-        // Best-effort cleanup if StopAsync was never called (failed-start paths). Idempotent.
-        StopSession(onlyIfIdle: false);
+        thread?.Join(TimeSpan.FromSeconds(2));
     }
 
     // High-performance log delegates (CA1848 — avoid string interpolation at call sites).

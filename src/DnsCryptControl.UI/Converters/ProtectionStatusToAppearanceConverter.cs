@@ -22,6 +22,8 @@ public sealed class ProtectionStatusToAppearanceConverter : IValueConverter
         ProtectionStatusView.PartiallyProtected => ControlAppearance.Caution,
         ProtectionStatusView.ProxyStopped => ControlAppearance.Caution,
         ProtectionStatusView.DiagnosticsUnavailable => ControlAppearance.Caution,
+        ProtectionStatusView.EasyCryptChecking or ProtectionStatusView.EasyCryptPaused or ProtectionStatusView.EasyCryptClassic
+            => ControlAppearance.Caution,
         ProtectionStatusView.HelperUnavailable => ControlAppearance.Danger,
         ProtectionStatusView.HelperIncompatible => ControlAppearance.Danger,
         ProtectionStatusView.Unprotected => ControlAppearance.Secondary,

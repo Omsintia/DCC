@@ -26,14 +26,18 @@ public class IpcMessagesTests
             IpcCommandType.VerifyResolution,
             // v5 (v1.3.0): the read-only per-app attribution poll (the helper's in-memory ETW
             // ring) behind the Query Monitor's App column; rode the v5 framing bump, no v6.
-            IpcCommandType.GetDnsAttributions,
+            IpcCommandType.GetDnsAttributions, IpcCommandType.ApplyConfig, IpcCommandType.GetConfigApplyResult, IpcCommandType.RestoreConfigApply,
+            IpcCommandType.CheckPostQuantum, IpcCommandType.ProbeEasyCrypt,
         })
         {
             Assert.True(System.Enum.IsDefined(expected));
         }
         // Exactly these verbs — a 22nd member would silently widen the privileged surface. Any change
         // here is a deliberate wire change: bump IpcProtocol.Version and update this pin in lockstep.
-        Assert.Equal(21, System.Enum.GetValues<IpcCommandType>().Length);
+        Assert.Equal(26, System.Enum.GetValues<IpcCommandType>().Length);
+        Assert.Equal(21, (int)IpcCommandType.ApplyConfig);
+        Assert.Equal(22, (int)IpcCommandType.GetConfigApplyResult);
+        Assert.Equal(23, (int)IpcCommandType.RestoreConfigApply);
     }
 
     [Fact]

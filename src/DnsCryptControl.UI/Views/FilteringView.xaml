@@ -509,8 +509,8 @@
                                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
                                     <TextBlock Text="Forwarding" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                     <TextBlock Text="{Binding Editors[5].Summary}" FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,1,0,0" TextWrapping="Wrap" />
-                                    <TextBlock Text="Order is load-bearing (first match wins) — the list preserves it verbatim."
-                                               FontSize="10" Foreground="#b25e09" Margin="0,1,0,0" />
+                                    <TextBlock Text="The first matching rule wins. To forward plain DNS over TCP through the main proxy, set 'proxy' in Configuration and start the server list with $PROXY: followed by explicit IP addresses."
+                                               FontSize="10" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,1,0,0" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                     <ui:Button Content="Import file…" Tag="Forwarding" Click="ImportFamily_Click" Margin="0,0,6,0"

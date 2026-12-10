@@ -8,11 +8,11 @@ public sealed record ForwardRuleLine(ForwardRule Rule) : RuleFileLine;
 /// <summary>
 /// A parsed forwarding_rules file: an ordered list of typed line-models
 /// (<see cref="ForwardRuleLine"/> | <see cref="BlankLine"/> | <see cref="CommentLine"/> |
-/// <see cref="UnparsedLine"/>) plus the lint findings. Parsing replicates dnscrypt-proxy 2.1.16's
+/// <see cref="UnparsedLine"/>) plus the lint findings. Parsing replicates dnscrypt-proxy 2.1.20's
 /// shared loader spine (<see cref="RuleTextLines"/> — byte-exact BOM strip / LF split /
 /// <c>TrimAndStripInlineComments</c>) then <c>parseForwardFile</c> in <c>plugin_forward.go</c>: a
 /// split on the FIRST whitespace only (domain, then the entire trimmed remainder as a
-/// comma-separated server list).
+/// comma-separated server list, optionally prefixed by <c>$PROXY:</c>).
 /// <para>
 /// Forwarding is STRICT: several problems are FATAL start-blockers surfaced as
 /// <see cref="RuleLintSeverity.Error"/> — a stray <c>*</c> in the domain, a missing separator, a
@@ -74,77 +74,12 @@ public sealed class ForwardRuleFile
                 continue;
             }
 
-            // Split on the FIRST whitespace only: domain = before it, servers = the entire trimmed
-            // remainder. No whitespace at all => a single token (a domain with no server) => fatal.
-            var sep = IndexOfFirstWhitespace(content);
-            if (sep < 0)
+            var line = ParseRule(content, comment, raw, lineNumber, findings);
+            lines.Add(line);
+            if (line is ForwardRuleLine parsed)
             {
-                findings.Add(new RuleLintFinding(
-                    RuleLintSeverity.Error,
-                    lineNumber,
-                    $"forwarding rule '{content}' has no server — a rule is 'domain servers' (e.g. example.com 9.9.9.9,8.8.8.8); the proxy won't start without a resolver"));
-                lines.Add(new UnparsedLine(content, comment));
-                continue;
+                accepted.Add((lineNumber, parsed.Rule));
             }
-
-            var rawDomain = content[..sep];
-            var serversStr = content[(sep + 1)..].Trim();
-
-            if (serversStr.Length == 0)
-            {
-                findings.Add(new RuleLintFinding(
-                    RuleLintSeverity.Error,
-                    lineNumber,
-                    $"forwarding rule '{content}' is missing a server after the domain — the proxy won't start"));
-                lines.Add(new UnparsedLine(content, comment));
-                continue;
-            }
-
-            if (!ForwardRule.NormalizeDomain(rawDomain, out var domain, out var domainError))
-            {
-                findings.Add(new RuleLintFinding(RuleLintSeverity.Error, lineNumber, domainError!));
-                lines.Add(new UnparsedLine(content, comment));
-                continue;
-            }
-
-            // Comma-split the server list; canonicalize each. A single bad server token is an Error
-            // (the proxy would drop it), but we KEEP the whole rule (with a finding) so it survives
-            // round-trip and the user can fix it — mirroring the cloaking/IP precedent where a
-            // flagged line still carries verbatim provenance. We flag every bad token.
-            var rawServers = serversStr.Split(',');
-            var canonicalServers = new List<string>(rawServers.Length);
-            var hadError = false;
-            foreach (var rawServer in rawServers)
-            {
-                var serverToken = rawServer.Trim();
-                if (ForwardRule.ClassifyServer(serverToken, out var canonical, out var severity, out var serverError))
-                {
-                    canonicalServers.Add(canonical);
-                    if (serverError is not null)
-                    {
-                        // A KEPT token with a warning (e.g. a relative $RESOLVCONF path).
-                        findings.Add(new RuleLintFinding(severity, lineNumber, serverError));
-                    }
-                }
-                else
-                {
-                    hadError = true;
-                    findings.Add(new RuleLintFinding(severity, lineNumber, serverError!));
-                }
-            }
-
-            // If any server token was rejected outright, the rule is invalid content — keep it
-            // verbatim as an UnparsedLine (never emit a partially-canonicalized rewrite that could
-            // silently change meaning). The findings above already name every offending token.
-            if (hadError)
-            {
-                lines.Add(new UnparsedLine(content, comment));
-                continue;
-            }
-
-            var rule = new ForwardRule(domain, canonicalServers, raw, comment);
-            lines.Add(new ForwardRuleLine(rule));
-            accepted.Add((lineNumber, rule));
         }
 
         DetectShadowing(accepted, findings);
@@ -154,6 +89,162 @@ public sealed class ForwardRuleFile
         findings.Sort((a, b) => a.LineNumber.CompareTo(b.LineNumber));
 
         return new ForwardRuleFile(lines, findings);
+    }
+
+    /// <summary>
+    /// Checks proxy-prefixed rows before a write, including files too large for the structured
+    /// editor. Returns the first blocking finding. An unwired draft can pass true to check syntax
+    /// alone. Scan one line at a time without building the editor model or comparing domain pairs.
+    /// </summary>
+    public static RuleLintFinding? ValidateProxyRules(string? text, bool hasMainProxy)
+    {
+        var error = ValidateForWrite(text, proxyRulesOnly: true, out var firstProxyLine);
+        if (!hasMainProxy && firstProxyLine is int number && (error is null || number < error.LineNumber))
+        {
+            return new RuleLintFinding(RuleLintSeverity.Error, number, MainProxyRequiredMessage);
+        }
+        return error;
+    }
+
+    public const string MainProxyRequiredMessage =
+        "$PROXY: sends plain DNS over TCP through the main proxy. Set 'proxy' in Configuration before enabling this rule.";
+
+    /// <summary>Checks syntax once, in file order, without the editor's cross-line shadowing pass.
+    /// Records the first valid proxy directive for a configuration check. The helper can restrict
+    /// its check to proxy-related rules when an existing file contains other legacy entries.</summary>
+    public static RuleLintFinding? ValidateForWrite(string? text, bool proxyRulesOnly, out int? firstProxyLine)
+    {
+        firstProxyLine = null;
+        if (string.IsNullOrEmpty(text) || (proxyRulesOnly && !text.Contains("$PROXY", StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        var remaining = text.AsSpan(text[0] == '\uFEFF' ? 1 : 0);
+        var findings = new List<RuleLintFinding>();
+        for (int lineNumber = 1; !remaining.IsEmpty; lineNumber++)
+        {
+            int lf = remaining.IndexOf('\n');
+            var line = lf < 0 ? remaining : remaining[..lf];
+            remaining = lf < 0 ? default : remaining[(lf + 1)..];
+            if (line.IsEmpty || line[0] == '#' || (proxyRulesOnly && !line.Contains("$PROXY", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            var raw = line.ToString();
+            var (content, comment) = RuleTextLines.StripInlineComment(raw);
+            if (content.Length == 0)
+            {
+                continue;
+            }
+            if (proxyRulesOnly)
+            {
+                int separator = IndexOfFirstWhitespace(content);
+                if (separator < 0 || !content[(separator + 1)..].Split(',').Any(
+                    s => s.TrimStart().StartsWith("$PROXY", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+            }
+
+            findings.Clear();
+            var parsed = ParseRule(content, comment, raw, lineNumber, findings);
+            if (findings.FirstOrDefault(f => f.Severity == RuleLintSeverity.Error) is { } error)
+            {
+                return error;
+            }
+            if (parsed is ForwardRuleLine { Rule.ViaProxy: true })
+            {
+                firstProxyLine ??= lineNumber;
+            }
+        }
+
+        return null;
+    }
+
+    private static RuleFileLine ParseRule(
+        string content, string? comment, string raw, int lineNumber, List<RuleLintFinding> findings)
+    {
+        // Split on the FIRST whitespace only: domain = before it, servers = the entire trimmed
+        // remainder. No whitespace at all => a single token (a domain with no server) => fatal.
+        var sep = IndexOfFirstWhitespace(content);
+        if (sep < 0)
+        {
+            findings.Add(new RuleLintFinding(
+                RuleLintSeverity.Error,
+                lineNumber,
+                $"forwarding rule '{content}' has no server — a rule is 'domain servers' (e.g. example.com 9.9.9.9,8.8.8.8); the proxy won't start without a resolver"));
+            return new UnparsedLine(content, comment);
+        }
+
+        var rawDomain = content[..sep];
+        var serversStr = content[(sep + 1)..].Trim();
+
+        if (serversStr.Length == 0)
+        {
+            findings.Add(new RuleLintFinding(
+                RuleLintSeverity.Error,
+                lineNumber,
+                $"forwarding rule '{content}' is missing a server after the domain — the proxy won't start"));
+            return new UnparsedLine(content, comment);
+        }
+
+        if (!ForwardRule.NormalizeDomain(rawDomain, out var domain, out var domainError))
+        {
+            findings.Add(new RuleLintFinding(RuleLintSeverity.Error, lineNumber, domainError!));
+            return new UnparsedLine(content, comment);
+        }
+
+        // Comma-split the server list; canonicalize each. A single bad server token is an Error
+        // (the proxy would drop it), but we KEEP the whole rule (with a finding) so it survives
+        // round-trip and the user can fix it — mirroring the cloaking/IP precedent where a
+        // flagged line still carries verbatim provenance. We flag every bad token.
+        var viaProxy = serversStr.StartsWith(ForwardRule.ProxyPrefix, StringComparison.Ordinal);
+        if (viaProxy)
+        {
+            serversStr = serversStr[ForwardRule.ProxyPrefix.Length..].TrimStart();
+        }
+
+        var rawServers = serversStr.Split(',');
+        var canonicalServers = new List<string>(rawServers.Length);
+        var hadError = false;
+        foreach (var rawServer in rawServers)
+        {
+            var serverToken = rawServer.Trim();
+            if (viaProxy && (serverToken.Length == 0 || serverToken.StartsWith('$')))
+            {
+                findings.Add(new RuleLintFinding(RuleLintSeverity.Error, lineNumber,
+                    "$PROXY: requires an explicit resolver IP for every entry. Specify IPv4 or IPv6 addresses with optional ports."));
+                hadError = true;
+                continue;
+            }
+
+            if (ForwardRule.ClassifyServer(serverToken, out var canonical, out var severity, out var serverError))
+            {
+                canonicalServers.Add(canonical);
+                if (serverError is not null)
+                {
+                    // A KEPT token with a warning (e.g. a relative $RESOLVCONF path).
+                    findings.Add(new RuleLintFinding(severity, lineNumber, serverError));
+                }
+            }
+            else
+            {
+                hadError = true;
+                findings.Add(new RuleLintFinding(severity, lineNumber, serverError!));
+            }
+        }
+
+        // If any server token was rejected outright, the rule is invalid content — keep it
+        // verbatim as an UnparsedLine (never emit a partially-canonicalized rewrite that could
+        // silently change meaning). The findings above already name every offending token.
+        if (hadError)
+        {
+            return new UnparsedLine(content, comment);
+        }
+
+        return new ForwardRuleLine(new ForwardRule(domain, canonicalServers, raw, comment) { ViaProxy = viaProxy });
     }
 
     /// <summary>
@@ -178,7 +269,12 @@ public sealed class ForwardRuleFile
             switch (Lines[i])
             {
                 case ForwardRuleLine { Rule: var rule }:
-                    sb.Append(rule.Domain).Append(' ').Append(string.Join(",", rule.Servers));
+                    sb.Append(rule.Domain).Append(' ');
+                    if (rule.ViaProxy)
+                    {
+                        sb.Append(ForwardRule.ProxyPrefix);
+                    }
+                    sb.Append(string.Join(",", rule.Servers));
                     if (rule.TrailingComment is not null)
                     {
                         sb.Append(' ').Append(rule.TrailingComment);

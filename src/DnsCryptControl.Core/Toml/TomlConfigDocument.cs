@@ -431,10 +431,44 @@ public sealed class TomlConfigDocument
         EnsureMutable();
 
         var (owner, kv) = FindKeyValueAndOwner(keyPath);
-        if (owner is null || kv is null) return false;
-        owner.RemoveChild(kv);
+        if (owner is not null && kv is not null)
+            owner.RemoveChild(kv);
+        else if (!RemoveInlineKey(keyPath))
+            return false;
         InvalidateModelCache(); // readers must see the removal
         return true;
+    }
+
+    private bool RemoveInlineKey(string keyPath)
+    {
+        for (var dot = keyPath.LastIndexOf('.'); dot > 0; dot = keyPath.LastIndexOf('.', dot - 1))
+        {
+            var (_, parent) = FindKeyValueAndOwner(keyPath[..dot]);
+            if (parent?.Value is InlineTableSyntax table)
+                return RemoveInlineField(table, keyPath[(dot + 1)..]);
+        }
+        return false;
+    }
+
+    private static bool RemoveInlineField(InlineTableSyntax table, string keyPath)
+    {
+        for (var i = 0; i < table.Items.ChildrenCount; i++)
+        {
+            var item = table.Items.GetChild(i) as InlineTableItemSyntax;
+            if (item?.KeyValue is not { } field || GetSemanticName(field.Key) is not { } name)
+                continue;
+            if (name == keyPath)
+            {
+                // A final comma is invalid in a TOML 1.0 inline table.
+                if (i > 0 && i == table.Items.ChildrenCount - 1 && table.Items.GetChild(i - 1) is InlineTableItemSyntax previous)
+                    previous.Comma = null;
+                table.Items.RemoveChild(item);
+                return true;
+            }
+            if (field.Value is InlineTableSyntax nested && keyPath.StartsWith(name + ".", StringComparison.Ordinal))
+                return RemoveInlineField(nested, keyPath[(name.Length + 1)..]);
+        }
+        return false;
     }
 
     private void SetValue(string keyPath, Func<ValueSyntax> createValue)

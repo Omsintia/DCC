@@ -49,13 +49,14 @@ public class FilteringViewModelTests
     {
         public ConfigLoadResult NextLoad { get; set; } = ConfigLoadResult.Fail("unscripted Load");
         public Queue<ConfigLoadResult> LoadQueue { get; } = new();
+        public Func<ConfigLoadResult>? LoadHandler { get; set; }
         public List<(string Text, string BaseSha256)> SaveCalls { get; } = new();
         public Func<string, string, CancellationToken, Task<ConfigSaveOutcome>>? SaveHandler { get; set; }
         private readonly Sequencer _seq;
 
         public FakeConfigFileService(Sequencer seq) => _seq = seq;
 
-        public ConfigLoadResult Load() => LoadQueue.Count > 0 ? LoadQueue.Dequeue() : NextLoad;
+        public ConfigLoadResult Load() => LoadHandler?.Invoke() ?? (LoadQueue.Count > 0 ? LoadQueue.Dequeue() : NextLoad);
 
         public Task<ConfigSaveOutcome> SaveAndApplyAsync(string candidateText, string baseSha256, CancellationToken ct)
         {
@@ -131,6 +132,206 @@ public class FilteringViewModelTests
 
     private static string CanonicalPath(string leaf) =>
         Path.Combine(UiPaths.ProgramDataDir, leaf);
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Proxied_forwarding_checks_current_config_and_raw_text_before_writing(bool enable, bool oversized)
+    {
+        using var h = new Harness();
+        string wiring = enable ? "" : $"forwarding_rules = '{CanonicalPath("forwarding-rules.txt")}'\n";
+        h.Config.NextLoad = ConfigLoadResult.Ok(wiring + "proxy = 'socks5://127.0.0.1:9050'", Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        // The main proxy was removed in another editor; an HTTP-only proxy cannot carry forwarded DNS.
+        h.Config.NextLoad = ConfigLoadResult.Ok(wiring + "http_proxy = 'http://127.0.0.1:8888'", Sha2);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Forwarding);
+        string padding = oversized ? string.Concat(Enumerable.Repeat("# ordinary comment\n", 60_000)) : "# header\n";
+        editor.RawText = padding + "example.org $PROXY:9.9.9.9";
+        if (oversized)
+            editor.ReparseRawText();
+        if (enable)
+            await h.Vm.EnableFamilyAsync(RuleFamily.Forwarding, CancellationToken.None);
+        else
+            await h.Vm.SaveFamilyFileAsync(RuleFamily.Forwarding, CancellationToken.None);
+
+        Assert.Empty(h.Rules.WriteCalls);
+        Assert.False(h.Vm.IsDirty);
+        Assert.Contains("$PROXY:", h.Vm.FamilyErrors[RuleFamily.Forwarding], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, "proxy = 'socks5://127.0.0.1:9050'", "example.org $PROXY:9.9.9.9")]
+    [InlineData(false, "", "example.org $PROXY:9.9.9.9")]
+    [InlineData(true, "", "example.org 9.9.9.9 # $PROXY:")]
+    public async Task Forwarding_writes_allowed_rules_and_unwired_drafts(bool enable, string config, string text)
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok(config, Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Forwarding);
+        editor.RawText = text;
+        editor.ReparseRawText();
+        if (enable)
+            await h.Vm.EnableFamilyAsync(RuleFamily.Forwarding, CancellationToken.None);
+        else
+            await h.Vm.SaveFamilyFileAsync(RuleFamily.Forwarding, CancellationToken.None);
+
+        Assert.Equal((RuleFileKind.Forwarding, text), Assert.Single(h.Rules.WriteCalls));
+        Assert.Equal(enable, h.Vm.IsDirty);
+    }
+
+    [Fact]
+    public async Task Forwarding_can_recover_by_replacing_an_invalid_rule_before_debounce()
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok($"forwarding_rules = '{CanonicalPath("forwarding-rules.txt")}'", Sha);
+        h.Rules.Reads[RuleFileKind.Forwarding] = new RuleFileSnapshot("example.org $PROXY:$DHCP", RuleFileState.Present, null);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Forwarding);
+        Assert.False(editor.IsValid);
+        editor.RawText = "example.org $DHCP";
+        await h.Vm.SaveFamilyFileAsync(RuleFamily.Forwarding, CancellationToken.None);
+        Assert.Equal((RuleFileKind.Forwarding, "example.org $DHCP"), Assert.Single(h.Rules.WriteCalls));
+    }
+
+    [Theory]
+    [InlineData("./FORWARDING-RULES.txt", true)]
+    [InlineData("forwarding-rules.txt", true)]
+    [InlineData("elsewhere/forwarding-rules.txt", false)]
+    public async Task Forwarding_resolves_relative_wiring_against_the_config_directory(string configured, bool managed)
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok($"forwarding_rules = '{configured}'\nproxy = 'socks5://127.0.0.1:9050'", Sha);
+        h.Rules.Reads[RuleFileKind.Forwarding] = new RuleFileSnapshot("example.org 9.9.9.9", RuleFileState.Present, null);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Forwarding);
+        Assert.Equal(managed ? "example.org 9.9.9.9" : "", editor.RawText);
+        Assert.Equal(!managed, h.Vm.ExternalPathBanners.ContainsKey(RuleFamily.Forwarding));
+        editor.RawText = "example.org $PROXY:9.9.9.9";
+        await h.Vm.SaveFamilyFileAsync(RuleFamily.Forwarding, CancellationToken.None);
+        if (managed)
+            Assert.Equal((RuleFileKind.Forwarding, editor.RawText), Assert.Single(h.Rules.WriteCalls));
+        else
+            Assert.Empty(h.Rules.WriteCalls);
+    }
+
+    [Fact]
+    public async Task Forwarding_save_validates_one_raw_snapshot_without_rebuilding_editor_rows()
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok("proxy = 'socks5://127.0.0.1:9050'", Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Forwarding);
+        const string first = "example.org $PROXY:9.9.9.9";
+        editor.RawText = first;
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRead = new ManualResetEventSlim();
+        h.Config.LoadHandler = () =>
+        {
+            reading.SetResult();
+            releaseRead.Wait(TimeSpan.FromSeconds(10));
+            return h.Config.NextLoad;
+        };
+        var saving = h.Vm.SaveFamilyFileAsync(RuleFamily.Forwarding, CancellationToken.None);
+        try
+        {
+            await reading.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(RawParseState.Pending, editor.RawParseState);
+            editor.RawText = "other.example $DHCP";
+        }
+        finally
+        {
+            releaseRead.Set();
+            await saving;
+        }
+        Assert.Equal((RuleFileKind.Forwarding, first), Assert.Single(h.Rules.WriteCalls));
+        Assert.Equal("other.example $DHCP", editor.RawText);
+    }
+
+    [Fact]
+    public async Task Oversized_forwarding_rejects_an_invalid_ordinary_line_before_writing()
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok("", Sha);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Forwarding);
+        editor.RawText = string.Concat(Enumerable.Repeat("# ordinary comment\n", 60_000)) + "broken.example";
+        await h.Vm.SaveFamilyFileAsync(RuleFamily.Forwarding, CancellationToken.None);
+        Assert.Empty(h.Rules.WriteCalls);
+        Assert.Contains("60001", h.Vm.FamilyErrors[RuleFamily.Forwarding], StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cloak_PTR_cycle_uses_loaded_config_for_display_and_current_config_for_save(bool loaded)
+    {
+        using var h = new Harness();
+        const string rules = "host.test 192.0.2.1\n=1.2.0.192.in-addr.arpa 1.2.0.192.in-addr.arpa";
+        string wire = $"cloaking_rules = '{CanonicalPath("cloaking-rules.txt")}'\n";
+        h.Config.NextLoad = ConfigLoadResult.Ok(wire + "cloak_ptr = " + (loaded ? "true" : "false"), Sha);
+        h.Rules.Reads[RuleFileKind.Cloaking] = new RuleFileSnapshot(rules, RuleFileState.Present, null);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Cloaking);
+        Assert.Equal(loaded, editor.IsValid);
+
+        h.Config.NextLoad = ConfigLoadResult.Ok(wire + "cloak_ptr = " + (loaded ? "false" : "true"), Sha2);
+        editor.RawText = rules + " # edited";
+        await h.Vm.SaveFamilyFileAsync(RuleFamily.Cloaking, CancellationToken.None);
+        if (loaded)
+            Assert.Empty(h.Rules.WriteCalls);
+        else
+            Assert.Equal((RuleFileKind.Cloaking, editor.RawText), Assert.Single(h.Rules.WriteCalls));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Disabling_cloak_PTR_checks_the_wired_managed_file_only(bool managed)
+    {
+        using var h = new Harness();
+        string path = managed ? "./CLOAKING-RULES.txt" : @"C:\external\cloaking-rules.txt";
+        h.Config.NextLoad = ConfigLoadResult.Ok($"cloaking_rules = '{path}'\ncloak_ptr = true", Sha);
+        h.Rules.Reads[RuleFileKind.Cloaking] = new RuleFileSnapshot(
+            "host 192.0.2.1\n=1.2.0.192.in-addr.arpa 1.2.0.192.in-addr.arpa", RuleFileState.Present, null);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        h.Vm.StageToggleBool("cloak_ptr", false);
+        await h.Vm.SaveConfigAsync(CancellationToken.None);
+        if (managed)
+        {
+            Assert.Empty(h.Config.SaveCalls);
+            Assert.Contains("Cloaking line 2", h.Vm.ConflictMessage, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Single(h.Config.SaveCalls);
+            Assert.Empty(h.Rules.WriteCalls);
+        }
+    }
+
+    [Fact]
+    public async Task Applying_cloak_PTR_refreshes_cloak_validation_without_editing_the_file()
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok("cloak_ptr = false", Sha);
+        const string rules = "host 192.0.2.1\n=1.2.0.192.in-addr.arpa 1.2.0.192.in-addr.arpa";
+        h.Rules.Reads[RuleFileKind.Cloaking] = new RuleFileSnapshot(rules, RuleFileState.Present, null);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == RuleFileKind.Cloaking);
+        Assert.False(editor.IsValid);
+        h.Vm.StageToggleBool("cloak_ptr", true);
+        await h.Vm.EnableFamilyAsync(RuleFamily.Cloaking, CancellationToken.None);
+        Assert.Empty(h.Rules.WriteCalls);
+
+        await h.Vm.SaveConfigAsync(CancellationToken.None);
+        Assert.Equal(RawParseState.Pending, editor.RawParseState);
+        editor.ReparseRawText(); // The harness uses a never-firing debounce.
+        Assert.True(editor.IsValid);
+        Assert.False(editor.IsDirty);
+        Assert.Equal(rules, editor.RawText);
+        Assert.Empty(h.Rules.WriteCalls);
+    }
 
     // ------------------------------------------------------------------ load
 
@@ -409,6 +610,24 @@ public class FilteringViewModelTests
     }
 
     // ------------------------------------------------------------- A5: @schedule cross-validation
+
+    [Theory]
+    [InlineData(RuleFileKind.AllowedNames)]
+    [InlineData(RuleFileKind.BlockedNames)]
+    public async Task regex_schedule_must_match_a_defined_name_exactly_or_the_list_cannot_save(RuleFileKind family)
+    {
+        using var h = new Harness();
+        h.Config.NextLoad = ConfigLoadResult.Ok("[schedules.Work]\nmon = [{after='09:00', before='17:00'}]\n", Sha);
+        h.Rules.Reads[family] = new RuleFileSnapshot(
+            "regex: `[a-z]+` @Work\nregex: `[a-z]+` @work\nordinary.test @work", RuleFileState.Present, DateTime.UtcNow);
+        await h.Vm.LoadAsync(CancellationToken.None);
+        var editor = h.Vm.Editors.Single(e => e.Kind == family);
+
+        Assert.DoesNotContain(editor.Findings, f => f.LineNumber == 1);
+        Assert.Contains(editor.Findings, f => f.LineNumber == 2 && f.Severity == RuleLintSeverity.Error);
+        Assert.Contains(editor.Findings, f => f.LineNumber == 3 && f.Severity == RuleLintSeverity.Warning);
+        Assert.False(editor.IsValid);
+    }
 
     [Fact]
     public async Task undefined_schedule_reference_surfaces_a_warning_on_the_names_family()

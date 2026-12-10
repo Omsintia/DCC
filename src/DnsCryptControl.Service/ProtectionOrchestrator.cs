@@ -61,6 +61,15 @@ public sealed class ProtectionOrchestrator : IProtectionOrchestrator
 
     public PlatformResult<ProtectionOutcome> EnableProtection(bool withKillSwitch)
     {
+        lock (_adapters.ProtectionTransitionLock) { return EnableUnderLock(withKillSwitch); }
+    }
+
+    private PlatformResult<ProtectionOutcome> EnableUnderLock(bool withKillSwitch)
+    {
+        var eligible = _adapters.ValidateBeforeEnable();
+        if (!eligible.Success)
+            return PlatformResult<ProtectionOutcome>.Fail(eligible.Error, eligible.Message ?? "prior DNS cannot be safely captured");
+
         // (1) Persist intent FIRST: a crash mid-apply must still re-assert loopback on boot
         // (fail-closed). If we cannot even persist intent, deny rather than apply unprotected.
         var intent = _protectionWriter.EnableProtection();
@@ -136,6 +145,11 @@ public sealed class ProtectionOrchestrator : IProtectionOrchestrator
 
     public PlatformResult DisableProtection()
     {
+        lock (_adapters.ProtectionTransitionLock) { return DisableUnderLock(); }
+    }
+
+    private PlatformResult DisableUnderLock()
+    {
         // Ordered teardown; intent is cleared LAST so a crash mid-teardown still re-asserts on boot.
         var ks = _killSwitch.SetKillSwitch(false);
         if (!ks.Success)
@@ -149,7 +163,7 @@ public sealed class ProtectionOrchestrator : IProtectionOrchestrator
         if (!restore.Success)
             LogDisableStepFailed(_logger, "RestoreDns", restore.Message ?? restore.Error.ToString(), null);
 
-        var stop = _proxy.Stop();
+        var stop = _proxy.StopByUser();
         if (!stop.Success)
             LogDisableStepFailed(_logger, "Stop(proxy)", stop.Message ?? stop.Error.ToString(), null);
 

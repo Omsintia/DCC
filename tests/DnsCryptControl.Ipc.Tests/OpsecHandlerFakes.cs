@@ -1,3 +1,4 @@
+using DnsCryptControl.Ipc.Commands;
 using System.Collections.Generic;
 using DnsCryptControl.Ipc.Dispatch;
 using DnsCryptControl.Platform;
@@ -150,7 +151,9 @@ internal static class TestHandlerRegistry
         IBinaryVerifyInstaller? binaryInstaller = null,
         IProtectionOrchestrator? orchestrator = null,
         IConfigWritePolicy? writePolicy = null,
-        IDnsAttributionSource? attributionSource = null) =>
+        IDnsAttributionSource? attributionSource = null,
+        IConfigApplyCoordinator? configApply = null,
+        IPostQuantumChecker? postQuantum = null) =>
         HandlerRegistry.Build(
             proxy,
             store,
@@ -164,7 +167,9 @@ internal static class TestHandlerRegistry
             binaryInstaller ?? new FakeBinaryVerifyInstaller(),
             orchestrator ?? new FakeProtectionOrchestrator(),
             writePolicy ?? new FakeConfigWritePolicy(),
-            attributionSource ?? new FakeDnsAttributionSource());
+            attributionSource ?? new FakeDnsAttributionSource(), configApply ?? new TestConfigApplyCoordinator(),
+            postQuantum ?? new RecordingPostQuantumChecker(),
+            _ => Result<EasyCryptProbeResponse>.Fail(IpcErrorCode.OperationFailed, "A relay fixture is unavailable."));
 
     public static CommandDispatcher BuildDispatcher(
         FakeProxyServiceController proxy,
@@ -175,8 +180,48 @@ internal static class TestHandlerRegistry
         IBinaryVerifyInstaller? binaryInstaller = null,
         IProtectionOrchestrator? orchestrator = null,
         IConfigWritePolicy? writePolicy = null,
-        IDnsAttributionSource? attributionSource = null) =>
+        IDnsAttributionSource? attributionSource = null,
+        IConfigApplyCoordinator? configApply = null,
+        IPostQuantumChecker? postQuantum = null) =>
         new(BuildHandlers(
             proxy, store, killSwitch, leak, protectionWriter, binaryInstaller, orchestrator, writePolicy,
-            attributionSource));
+            attributionSource, configApply, postQuantum));
+}
+
+internal sealed class RecordingPostQuantumChecker : IPostQuantumChecker
+{
+    public string[] Names { get; private set; } = [];
+
+    public PlatformResult<PostQuantumServerResult[]> Check(string[] serverNames)
+    {
+        Names = serverNames;
+        return PlatformResult<PostQuantumServerResult[]>.Ok(serverNames.Select(n => new PostQuantumServerResult(n, PostQuantumState.BehindRelay)).ToArray());
+    }
+}
+
+internal sealed class TestConfigApplyCoordinator : IConfigApplyCoordinator
+{
+    internal readonly List<ApplyConfigPayload> Writes = new();
+    internal readonly List<Guid> Lookups = new();
+    internal readonly List<Guid> Restores = new();
+
+    public ConfigApplyResult Apply(Guid operationId, string baseSha256, string tomlText)
+    {
+        Writes.Add(new(operationId, baseSha256, tomlText));
+        return new(operationId, ConfigApplyState.Applied);
+    }
+
+    public ConfigApplyResult GetResult(Guid operationId)
+    {
+        Lookups.Add(operationId);
+        return new(operationId, ConfigApplyState.Restored, "Previous configuration restored.");
+    }
+
+    public ConfigApplyResult Restore(Guid operationId)
+    {
+        Restores.Add(operationId);
+        return new(operationId, ConfigApplyState.Restored);
+    }
+
+    public ConfigApplyResult GetLatestResult() => new(Writes.LastOrDefault()?.OperationId ?? Guid.Empty, ConfigApplyState.Unknown);
 }

@@ -8,7 +8,7 @@ public sealed record IpRuleLine(IpRule Rule) : RuleFileLine;
 /// <summary>
 /// A parsed blocked_ips / allowed_ips file: an ordered list of typed line-models
 /// (<see cref="IpRuleLine"/> | <see cref="BlankLine"/> | <see cref="CommentLine"/> |
-/// <see cref="UnparsedLine"/>) plus the lint findings. Parsing replicates dnscrypt-proxy 2.1.16's
+/// <see cref="UnparsedLine"/>) plus the lint findings. Parsing replicates dnscrypt-proxy 2.1.20's
 /// shared loader spine (<see cref="RuleTextLines"/> — the byte-exact BOM strip / LF split /
 /// <c>TrimAndStripInlineComments</c>) then <c>LoadIPRules</c>/<c>ParseIPRule</c> classification via
 /// <see cref="IpRule.Classify"/>.

@@ -1,4 +1,5 @@
 using DnsCryptControl.Ipc;
+using DnsCryptControl.Platform;
 using DnsCryptControl.Ipc.Commands;
 using DnsCryptControl.Ipc.Serialization;
 using DnsCryptControl.Ipc.Transport;
@@ -90,6 +91,24 @@ public sealed class HelperClient : IHelperClient
         ArgumentNullException.ThrowIfNull(content);
         return CallAsync(IpcCommandType.WriteRuleFile, new WriteRuleFilePayload(kind, content), ct);
     }
+
+    public Task<Result<ConfigApplyResult>?> ApplyConfigAsync(ApplyConfigPayload payload, CancellationToken ct) =>
+        CallAsync<ApplyConfigPayload, ConfigApplyResult>(IpcCommandType.ApplyConfig, payload, ct);
+
+    public Task<Result<PostQuantumServerResult[]>?> CheckPostQuantumAsync(string[] serverNames, CancellationToken ct) =>
+        CallAsync<CheckPostQuantumPayload, PostQuantumServerResult[]>(IpcCommandType.CheckPostQuantum,
+            new CheckPostQuantumPayload(serverNames), ct);
+
+    public Task<Result<EasyCryptProbeResponse>?> ProbeEasyCryptAsync(EasyCryptProbePayload payload, CancellationToken ct) =>
+        CallAsync<EasyCryptProbePayload, EasyCryptProbeResponse>(IpcCommandType.ProbeEasyCrypt, payload, ct);
+
+    public Task<Result<ConfigApplyResult>?> GetConfigApplyResultAsync(Guid? operationId, CancellationToken ct) =>
+        CallAsync<GetConfigApplyResultPayload, ConfigApplyResult>(IpcCommandType.GetConfigApplyResult,
+            new GetConfigApplyResultPayload(operationId), ct);
+
+    public Task<Result<ConfigApplyResult>?> RestoreConfigApplyAsync(Guid operationId, CancellationToken ct) =>
+        CallAsync<RestoreConfigApplyPayload, ConfigApplyResult>(IpcCommandType.RestoreConfigApply,
+            new RestoreConfigApplyPayload(operationId), ct);
 
     public Task<Result?> UninstallProxyServiceAsync(CancellationToken ct) =>
         InvokeAsync(

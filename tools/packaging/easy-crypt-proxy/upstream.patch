@@ -1,0 +1,654 @@
+diff --git a/dnscrypt-proxy/config.go b/dnscrypt-proxy/config.go
+index 8a93530..11efdd6 100644
+--- a/dnscrypt-proxy/config.go
++++ b/dnscrypt-proxy/config.go
+@@ -28,6 +28,8 @@ type Config struct {
+ 	LogFileLatest            bool               `toml:"log_file_latest"`
+ 	UseSyslog                bool               `toml:"use_syslog"`
+ 	ServerNames              []string           `toml:"server_names"`
++	EasyCryptMode            string             `toml:"easy_crypt_mode"`
++	EasyCryptNoSystemDNS     bool               `toml:"easy_crypt_no_system_dns"`
+ 	DisabledServerNames      []string           `toml:"disabled_server_names"`
+ 	ListenAddresses          []string           `toml:"listen_addresses"`
+ 	LocalDoH                 LocalDoHConfig     `toml:"local_doh"`
+@@ -349,8 +351,16 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
+ 		)
+ 	}
+ 	WarnIfMaybeWritableByOtherUsers(foundConfigFile)
++	foundConfigFile, err = filepath.Abs(foundConfigFile)
++	if err != nil {
++		return err
++	}
++	configBytes, err := os.ReadFile(foundConfigFile)
++	if err != nil {
++		return err
++	}
+ 	config := newConfig()
+-	md, err := toml.DecodeFile(foundConfigFile, &config)
++	md, err := toml.Decode(string(configBytes), &config)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -373,6 +383,13 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
+ 	if len(undecoded) > 0 {
+ 		return fmt.Errorf("Unsupported key in configuration file: [%s]", undecoded[0])
+ 	}
++	proxy.easyCrypt, err = configureEasyCrypt(&config, foundConfigFile, configBytes)
++	if err != nil {
++		return err
++	}
++	if err := configureEasyCryptBootstrap(&config); err != nil {
++		return err
++	}
+ 
+ 	// Set up basic proxy properties
+ 	proxy.showCerts = *flags.ShowCerts || len(os.Getenv("SHOW_CERTS")) > 0
+@@ -480,7 +497,14 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
+ 	}
+ 
+ 	// Load sources and verify servers
+-	if !config.OfflineMode {
++	if proxy.easyCrypt != nil {
++		for _, pair := range proxy.easyCrypt.pairs {
++			proxy.registeredServers = append(proxy.registeredServers, RegisteredServer{name: pair.name, stamp: pair.stamp})
++		}
++		if err := proxy.updateRegisteredServers(); err != nil {
++			return err
++		}
++	} else if !config.OfflineMode {
+ 		if err := config.loadSources(proxy); err != nil {
+ 			return err
+ 		}
+@@ -666,7 +690,8 @@ func (config *Config) loadSources(proxy *Proxy) error {
+ 			}
+ 		}
+ 	}
+-	if len(config.ServerNames) == 0 {
++	explicitNames := len(config.ServerNames) != 0
++	if !explicitNames {
+ 		for serverName := range config.StaticsConfig {
+ 			config.ServerNames = append(config.ServerNames, serverName)
+ 		}
+@@ -683,7 +708,10 @@ func (config *Config) loadSources(proxy *Proxy) error {
+ 		if err != nil {
+ 			return fmt.Errorf("Stamp error for the static [%s] definition: [%v]", serverName, err)
+ 		}
+-		proxy.registeredServers = append(proxy.registeredServers, RegisteredServer{name: serverName, stamp: stamp})
++		proxy.registeredServers = append(proxy.registeredServers, RegisteredServer{
++			name: serverName, stamp: stamp,
++			easyCryptStaticPin: explicitNames && config.isEasyCryptStaticPin(serverName, stamp),
++		})
+ 	}
+ 	if err := proxy.updateRegisteredServers(); err != nil {
+ 		return err
+@@ -691,6 +719,38 @@ func (config *Config) loadSources(proxy *Proxy) error {
+ 	return nil
+ }
+ 
++func (config *Config) isEasyCryptStaticPin(name string, stamp stamps.ServerStamp) bool {
++	if stamp.Proto != stamps.StampProtoTypeDNSCrypt || !config.AnonymizedDNS.SkipIncompatible ||
++		config.AnonymizedDNS.DirectCertFallback || !easyCryptAlias(name) || strings.Contains(name, ".") {
++		return false
++	}
++	suffix, ok := strings.CutPrefix(name, "easy-crypt-")
++	if !ok {
++		return false
++	}
++	number, label, ok := strings.Cut(suffix, "-")
++	index, err := strconv.Atoi(number)
++	if !ok || label == "" || err != nil || index < 1 || index > easyCryptMaxPairs || strconv.Itoa(index) != number {
++		return false
++	}
++	var matched *AnonymizedDNSRouteConfig
++	for i := range config.AnonymizedDNS.Routes {
++		route := &config.AnonymizedDNS.Routes[i]
++		if route.ServerName != name {
++			continue
++		}
++		if matched != nil || len(route.RelayNames) != 1 {
++			return false
++		}
++		matched = route
++	}
++	if matched == nil {
++		return false
++	}
++	relay, err := stamps.NewServerStampFromString(matched.RelayNames[0])
++	return err == nil && relay.Proto == stamps.StampProtoTypeDNSCryptRelay
++}
++
+ func (config *Config) loadSource(proxy *Proxy, cfgSourceName string, cfgSource *SourceConfig) error {
+ 	if len(cfgSource.URLs) == 0 {
+ 		if len(cfgSource.URL) == 0 {
+diff --git a/dnscrypt-proxy/config_loader.go b/dnscrypt-proxy/config_loader.go
+index 9e609a6..ae3bb6d 100644
+--- a/dnscrypt-proxy/config_loader.go
++++ b/dnscrypt-proxy/config_loader.go
+@@ -95,6 +95,10 @@ func configureXTransport(proxy *Proxy, config *Config) error {
+ 		proxy.xTransport.ignoreSystemDNS = config.IgnoreSystemDNS
+ 	}
+ 	proxy.xTransport.bootstrapResolvers = config.BootstrapResolvers
++	proxy.xTransport.noSystemDNS = config.EasyCryptNoSystemDNS
++	if proxy.xTransport.noSystemDNS {
++		proxy.xTransport.ignoreSystemDNS = true
++	}
+ 	proxy.xTransport.useIPv4 = config.SourceIPv4
+ 	proxy.xTransport.useIPv6 = config.SourceIPv6
+ 	proxy.xTransport.keepAlive = time.Duration(config.KeepAlive) * time.Second
+@@ -492,9 +496,11 @@ func initializeNetworking(proxy *Proxy, flags *ConfigFlags, config *Config) erro
+ 		return nil
+ 	}
+ 
+-	netprobeAddress, netprobeTimeout := determineNetprobeAddress(flags, config)
+-	if err := NetProbe(proxy, netprobeAddress, netprobeTimeout); err != nil {
+-		return err
++	if !config.EasyCryptNoSystemDNS {
++		netprobeAddress, netprobeTimeout := determineNetprobeAddress(flags, config)
++		if err := NetProbe(proxy, netprobeAddress, netprobeTimeout); err != nil {
++			return err
++		}
+ 	}
+ 
+ 	for _, listenAddrStr := range proxy.listenAddresses {
+diff --git a/dnscrypt-proxy/crypto.go b/dnscrypt-proxy/crypto.go
+index b0101a3..7d2f635 100644
+--- a/dnscrypt-proxy/crypto.go
++++ b/dnscrypt-proxy/crypto.go
+@@ -104,6 +104,7 @@ func (proxy *Proxy) recomputeServerSharedKeyLocked(serverInfo *ServerInfo) {
+ 		&serverInfo.ServerPk,
+ 		&serverInfo.Name,
+ 	)
++	serverInfo.sharedKeyClient = proxy.proxyPublicKey
+ }
+ 
+ func (proxy *Proxy) initDNSCryptClientKey() error {
+@@ -186,6 +187,10 @@ func (proxy *Proxy) Encrypt(
+ 		proxy.cryptoKeyMu.RLock()
+ 		serverSharedKey := serverInfo.SharedKey
+ 		proxyPublicKey := proxy.proxyPublicKey
++		if proxy.easyCrypt != nil && serverInfo.sharedKeyClient != proxyPublicKey {
++			// A managed route can outlive key rotation while a request is in flight.
++			serverSharedKey = ComputeSharedKey(serverInfo.CryptoConstruction, &proxy.proxySecretKey, &serverInfo.ServerPk, &serverInfo.Name)
++		}
+ 		proxy.cryptoKeyMu.RUnlock()
+ 		sharedKey = &serverSharedKey
+ 		publicKey = &proxyPublicKey
+diff --git a/dnscrypt-proxy/dnscrypt_certs.go b/dnscrypt-proxy/dnscrypt_certs.go
+index 08fcb8e..00ca673 100644
+--- a/dnscrypt-proxy/dnscrypt_certs.go
++++ b/dnscrypt-proxy/dnscrypt_certs.go
+@@ -20,6 +20,8 @@ type CertInfo struct {
+ 	ForwardSecurity    bool
+ 	PqPublicKey        []byte
+ 	PqCertContext      []byte
++	notBefore          time.Time
++	notAfter           time.Time
+ }
+ 
+ func FetchCurrentDNSCryptCert(
+@@ -224,6 +226,8 @@ func FetchCurrentDNSCryptCert(
+ 		}
+ 		highestSerial = serial
+ 		certInfo.CryptoConstruction = cryptoConstruction
++		certInfo.notBefore = time.Unix(int64(tsBegin), 0)
++		certInfo.notAfter = time.Unix(int64(tsEnd), 0)
+ 		if isNew {
+ 			dlog.Noticef("[%s] OK (DNSCrypt) - rtt: %dms%s", *serverName, rtt.Nanoseconds()/1000000, certCountStr)
+ 		} else {
+diff --git a/dnscrypt-proxy/main.go b/dnscrypt-proxy/main.go
+index 568e70a..e257472 100644
+--- a/dnscrypt-proxy/main.go
++++ b/dnscrypt-proxy/main.go
+@@ -38,6 +38,7 @@ func main() {
+ 
+ 	svcFlag := flag.String("service", "", fmt.Sprintf("Control the system service: %q", service.ControlAction))
+ 	version := flag.Bool("version", false, "print current proxy version")
++	easyCrypt := flag.Bool("easy-crypt-capability", false, "print the Easy Crypt engine capability")
+ 	flags := ConfigFlags{}
+ 	flags.Resolve = flag.String("resolve", "", "resolve a DNS name (string can be <name> or <name>,<resolver address>)")
+ 	flags.List = flag.Bool("list", false, "print the list of available resolvers for the enabled filters")
+@@ -52,6 +53,11 @@ func main() {
+ 
+ 	flag.Parse()
+ 
++	if *easyCrypt {
++		fmt.Println(easyCryptCapability)
++		return
++	}
++
+ 	if *version {
+ 		fmt.Println(AppVersion)
+ 		os.Exit(0)
+diff --git a/dnscrypt-proxy/odoh_refresh_test.go b/dnscrypt-proxy/odoh_refresh_test.go
+index eff53be..887b7f2 100644
+--- a/dnscrypt-proxy/odoh_refresh_test.go
++++ b/dnscrypt-proxy/odoh_refresh_test.go
+@@ -44,7 +44,10 @@ func TestBeginODoHRefreshFailureCooldown(t *testing.T) {
+ 	if s.beginODoHRefresh("server-a", time.Hour) {
+ 		t.Fatal("claim should be denied within the failure cooldown")
+ 	}
+-	if !s.beginODoHRefresh("server-a", time.Nanosecond) {
++	s.odohRefreshMu.Lock()
++	s.odohLastFailureAt["server-a"] = time.Now().Add(-2 * time.Hour)
++	s.odohRefreshMu.Unlock()
++	if !s.beginODoHRefresh("server-a", time.Hour) {
+ 		t.Fatal("claim should succeed once the failure cooldown has elapsed")
+ 	}
+ 	s.endODoHRefresh("server-a", false)
+@@ -62,7 +65,10 @@ func TestEndODoHRefreshSuccessClearsCooldown(t *testing.T) {
+ 	if !stamped {
+ 		t.Fatal("a failed refresh should stamp the failure timestamp")
+ 	}
+-	if !s.beginODoHRefresh("server-a", time.Nanosecond) {
++	s.odohRefreshMu.Lock()
++	s.odohLastFailureAt["server-a"] = time.Now().Add(-2 * time.Hour)
++	s.odohRefreshMu.Unlock()
++	if !s.beginODoHRefresh("server-a", time.Hour) {
+ 		t.Fatal("claim should succeed once the failure cooldown has elapsed")
+ 	}
+ 	s.endODoHRefresh("server-a", true)
+diff --git a/dnscrypt-proxy/plugins.go b/dnscrypt-proxy/plugins.go
+index 9195c43..c746393 100644
+--- a/dnscrypt-proxy/plugins.go
++++ b/dnscrypt-proxy/plugins.go
+@@ -90,6 +90,7 @@ type PluginsState struct {
+ 	cacheNegMinTTL                   uint32
+ 	cacheMinTTL                      uint32
+ 	cacheHit                         bool
++	skipLogging                      bool
+ 	dnssec                           bool
+ }
+ 
+@@ -389,7 +390,7 @@ func (pluginsState *PluginsState) ApplyResponsePlugins(
+ }
+ 
+ func (pluginsState *PluginsState) ApplyLoggingPlugins(pluginsGlobals *PluginsGlobals) error {
+-	if len(*pluginsGlobals.loggingPlugins) == 0 {
++	if pluginsState.skipLogging || len(*pluginsGlobals.loggingPlugins) == 0 {
+ 		return nil
+ 	}
+ 	pluginsState.requestEnd = time.Now()
+diff --git a/dnscrypt-proxy/proxy.go b/dnscrypt-proxy/proxy.go
+index e84d451..0bb7a8b 100644
+--- a/dnscrypt-proxy/proxy.go
++++ b/dnscrypt-proxy/proxy.go
+@@ -4,6 +4,7 @@
+ 	"bytes"
+ 	"context"
+ 	"encoding/binary"
++	"errors"
+ 	"net"
+ 	"os"
+ 	"runtime"
+@@ -101,6 +102,7 @@ type Proxy struct {
+ 	pluginBlockUnqualified        bool
+ 	showCerts                     bool
+ 	pqDNSCrypt                    bool
++	easyCrypt                     *easyCryptPolicy
+ 	certIgnoreTimestamp           bool
+ 	forceTCP                      bool
+ 	skipAnonIncompatibleResolvers bool
+@@ -141,6 +143,9 @@ func (proxy *Proxy) registerLocalDoHListener(listener *net.TCPListener) {
+ }
+ 
+ func (proxy *Proxy) handleNetworkChange() {
++	if proxy.easyCrypt != nil {
++		defer proxy.easyCrypt.requestCheck()
++	}
+ 	if proxy.ephemeralKeys {
+ 		return
+ 	}
+@@ -319,6 +324,10 @@ func (proxy *Proxy) StartProxy() {
+ 	}
+ 	proxy.xTransport.internalResolverReady.Store(false)
+ 	proxy.xTransport.internalResolvers = proxy.listenAddresses
++	if proxy.easyCrypt != nil && !proxy.showCerts {
++		proxy.easyCrypt.start(proxy)
++		return
++	}
+ 	liveServers, err := proxy.serversInfo.refresh(proxy)
+ 	if liveServers > 0 {
+ 		proxy.certIgnoreTimestamp = false
+@@ -434,6 +443,13 @@ func (proxy *Proxy) updateRegisteredServers() error {
+ 				}
+ 				var found bool
+ 				for i, currentRegisteredServer := range proxy.registeredServers {
++					// Catalog selection folds case but relay routes use the exact
++					// alias. Keep both collisions out of the pinned selection.
++					if currentRegisteredServer.easyCryptStaticPin &&
++						strings.EqualFold(currentRegisteredServer.name, registeredServer.name) {
++						found = true
++						break
++					}
+ 					if currentRegisteredServer.name == registeredServer.name {
+ 						found = true
+ 						if currentRegisteredServer.stamp.String() != registeredServer.stamp.String() {
+@@ -652,7 +668,11 @@ func (proxy *Proxy) exchangeWithUDPServer(
+ 	encryptedQuery []byte,
+ 	clientNonce []byte,
+ 	queryEpoch uint64,
++	deadline time.Time,
+ ) ([]byte, error) {
++	if proxy.easyCrypt != nil && !proxy.easyCrypt.permits(serverInfo, time.Now()) {
++		return nil, errors.New("Easy Crypt UDP route is no longer eligible")
++	}
+ 	upstreamAddr := serverInfo.UDPAddr
+ 	if serverInfo.Relay != nil && serverInfo.Relay.Dnscrypt != nil {
+ 		upstreamAddr = serverInfo.Relay.Dnscrypt.RelayUDPAddr
+@@ -668,7 +688,10 @@ func (proxy *Proxy) exchangeWithUDPServer(
+ 		return nil, err
+ 	}
+ 
+-	if err := pc.SetDeadline(time.Now().Add(serverInfo.Timeout)); err != nil {
++	if deadline.IsZero() {
++		deadline = time.Now().Add(serverInfo.Timeout)
++	}
++	if err := pc.SetDeadline(deadline); err != nil {
+ 		proxy.udpConnPool.Discard(pc)
+ 		return nil, err
+ 	}
+@@ -753,7 +776,11 @@ func (proxy *Proxy) exchangeWithTCPServer(
+ 	encryptedQuery []byte,
+ 	clientNonce []byte,
+ 	queryEpoch uint64,
++	deadline time.Time,
+ ) ([]byte, error) {
++	if proxy.easyCrypt != nil && !proxy.easyCrypt.permits(serverInfo, time.Now()) {
++		return nil, errors.New("Easy Crypt TCP route is no longer eligible")
++	}
+ 	upstreamAddr := serverInfo.TCPAddr
+ 	if serverInfo.Relay != nil && serverInfo.Relay.Dnscrypt != nil {
+ 		upstreamAddr = serverInfo.Relay.Dnscrypt.RelayTCPAddr
+@@ -762,7 +789,12 @@ func (proxy *Proxy) exchangeWithTCPServer(
+ 	var pc net.Conn
+ 	proxyDialer := proxy.xTransport.proxyDialer
+ 	if proxyDialer == nil {
+-		pc, err = net.DialTimeout("tcp", upstreamAddr.String(), serverInfo.Timeout)
++		if deadline.IsZero() {
++			pc, err = net.DialTimeout("tcp", upstreamAddr.String(), serverInfo.Timeout)
++		} else {
++			dialer := net.Dialer{Deadline: deadline}
++			pc, err = dialer.Dial("tcp", upstreamAddr.String())
++		}
+ 	} else {
+ 		pc, err = (*proxyDialer).Dial("tcp", upstreamAddr.String())
+ 	}
+@@ -770,7 +802,10 @@ func (proxy *Proxy) exchangeWithTCPServer(
+ 		return nil, err
+ 	}
+ 	defer pc.Close()
+-	if err := pc.SetDeadline(time.Now().Add(serverInfo.Timeout)); err != nil {
++	if deadline.IsZero() {
++		deadline = time.Now().Add(serverInfo.Timeout)
++	}
++	if err := pc.SetDeadline(deadline); err != nil {
+ 		return nil, err
+ 	}
+ 	if serverInfo.Relay != nil && serverInfo.Relay.Dnscrypt != nil {
+@@ -863,6 +898,10 @@ func (proxy *Proxy) processIncomingQuery(
+ 
+ 	// Initialize plugin state
+ 	pluginsState := NewPluginsState(proxy, clientProto, clientAddr, serverProto, start)
++	if proxy.easyCrypt != nil && (onlyCached ||
++		len(proxy.easyCrypt.candidates(time.Now(), proxy.networkEpoch())) == 0) {
++		return proxy.easyCryptServFail(query, &pluginsState, clientProto, clientAddr, clientPc)
++	}
+ 
+ 	var serverInfo *ServerInfo
+ 	var serverName string = "-"
+@@ -872,6 +911,9 @@ func (proxy *Proxy) processIncomingQuery(
+ 		&proxy.pluginsGlobals,
+ 		query,
+ 		func() (*ServerInfo, bool) {
++			if proxy.easyCrypt != nil {
++				return nil, false // DNSCrypt padding is applied during encryption.
++			}
+ 			// Only get server info once when actually needed
+ 			if serverInfo == nil {
+ 				serverInfo = proxy.serversInfo.getOne()
+@@ -924,23 +966,31 @@ func() (*ServerInfo, bool) {
+ 	// Process query with a DNS server if there's no cached response
+ 	// Note: if serverInfo is still nil here, we need to get it
+ 	if len(response) == 0 {
+-		if serverInfo == nil {
++		var exchangeResponse []byte
++		var err error
++		if proxy.easyCrypt != nil {
++			exchangeResponse, serverInfo = proxy.exchangeEasyCrypt(query, pluginsState.questionMsg, &pluginsState, serverProto, start)
++			if serverInfo == nil {
++				return proxy.easyCryptServFail(query, &pluginsState, clientProto, clientAddr, clientPc)
++			}
++		} else if serverInfo == nil {
+ 			serverInfo = proxy.serversInfo.getOne()
+ 			if serverInfo != nil {
+ 				serverName = serverInfo.Name
+ 			}
+ 		}
+ 		if serverInfo != nil {
+-			pluginsState.serverName = serverName
+-			if serverInfo.Relay != nil {
+-				pluginsState.relayName = serverInfo.Relay.Name
+-			}
+-
+-			exchangeResponse, err := handleDNSExchange(proxy, serverInfo, &pluginsState, query, serverProto)
++			if proxy.easyCrypt == nil {
++				pluginsState.serverName = serverName
++				if serverInfo.Relay != nil {
++					pluginsState.relayName = serverInfo.Relay.Name
++				}
++				exchangeResponse, err = handleDNSExchange(proxy, serverInfo, &pluginsState, query, serverProto)
+ 
+-			// Update server statistics for WP2 strategy
+-			success := (err == nil && exchangeResponse != nil)
+-			proxy.serversInfo.updateServerStats(serverName, success)
++				// Update server statistics for WP2 strategy
++				success := (err == nil && exchangeResponse != nil)
++				proxy.serversInfo.updateServerStats(serverName, success)
++			}
+ 
+ 			if err != nil || exchangeResponse == nil {
+ 				return response
+diff --git a/dnscrypt-proxy/query_processing.go b/dnscrypt-proxy/query_processing.go
+index 7000f15..ae9346d 100644
+--- a/dnscrypt-proxy/query_processing.go
++++ b/dnscrypt-proxy/query_processing.go
+@@ -41,6 +41,17 @@ func processDNSCryptQuery(
+ 	pluginsState *PluginsState,
+ 	query []byte,
+ 	serverProto string,
++) ([]byte, error) {
++	return processDNSCryptQueryWithin(proxy, serverInfo, pluginsState, query, serverProto, time.Time{})
++}
++
++func processDNSCryptQueryWithin(
++	proxy *Proxy,
++	serverInfo *ServerInfo,
++	pluginsState *PluginsState,
++	query []byte,
++	serverProto string,
++	deadline time.Time,
+ ) ([]byte, error) {
+ 	sharedKey, encryptedQuery, clientNonce, queryEpoch, err := proxy.Encrypt(serverInfo, query, serverProto)
+ 	if err != nil && serverProto == "udp" {
+@@ -59,7 +70,12 @@ func processDNSCryptQuery(
+ 	var response []byte
+ 
+ 	if serverProto == "udp" {
+-		response, err = proxy.exchangeWithUDPServer(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch)
++		udpDeadline := deadline
++		if !deadline.IsZero() {
++			now := time.Now()
++			udpDeadline = now.Add(deadline.Sub(now) / 2)
++		}
++		response, err = proxy.exchangeWithUDPServer(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch, udpDeadline)
+ 		retryOverTCP := false
+ 		if err == nil && len(response) >= MinDNSPacketSize && response[2]&0x02 == 0x02 {
+ 			retryOverTCP = true
+@@ -76,15 +92,15 @@ func processDNSCryptQuery(
+ 				serverInfo.noticeFailure(proxy)
+ 				return nil, err
+ 			}
+-			response, err = proxy.exchangeWithTCPServer(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch)
++			response, err = proxy.exchangeWithTCPServer(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch, deadline)
+ 		}
+ 	} else {
+-		response, err = proxy.exchangeWithTCPServer(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch)
++		response, err = proxy.exchangeWithTCPServer(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch, deadline)
+ 	}
+ 
+ 	// Check for stale response if there was an error
+ 	if err != nil {
+-		if stale, ok := pluginsState.sessionData["stale"]; ok {
++		if stale, ok := pluginsState.sessionData["stale"]; ok && proxy.easyCrypt == nil {
+ 			dlog.Debug("Serving stale response")
+ 			staleMsg := stale.(*dns.Msg)
+ 			if packErr := staleMsg.Pack(); packErr == nil {
+diff --git a/dnscrypt-proxy/serversInfo.go b/dnscrypt-proxy/serversInfo.go
+index 81ceb47..59dadba 100644
+--- a/dnscrypt-proxy/serversInfo.go
++++ b/dnscrypt-proxy/serversInfo.go
+@@ -29,9 +29,10 @@
+ )
+ 
+ type RegisteredServer struct {
+-	name        string
+-	stamp       stamps.ServerStamp
+-	description string
++	name               string
++	stamp              stamps.ServerStamp
++	description        string
++	easyCryptStaticPin bool
+ }
+ 
+ type ServerBugs struct {
+@@ -57,8 +58,11 @@ type ServerInfo struct {
+ 	initialRtt         int
+ 	Timeout            time.Duration
+ 	CryptoConstruction CryptoConstruction
++	certNotBefore      time.Time
++	certNotAfter       time.Time
+ 	ServerPk           [32]byte
+ 	SharedKey          [32]byte
++	sharedKeyClient    [32]byte
+ 	MagicQuery         [8]byte
+ 	PqPublicKey        []byte
+ 	PqCertContext      []byte
+@@ -692,6 +696,13 @@ func relayProtoForServerProto(proto stamps.StampProtoType) (stamps.StampProtoTyp
+ }
+ 
+ func route(proxy *Proxy, name string, serverProto stamps.StampProtoType) (*Relay, error) {
++	if proxy.easyCrypt != nil {
++		pair, valid := proxy.easyCrypt.byName[name]
++		if !valid || serverProto != stamps.StampProtoTypeDNSCrypt {
++			return nil, errors.New("Easy Crypt route is not pinned")
++		}
++		return pair.relay, nil
++	}
+ 	routes := proxy.routes
+ 	if routes == nil {
+ 		return nil, nil
+@@ -860,6 +871,10 @@ func fetchDNSCryptServerInfo(proxy *Proxy, name string, stamp stamps.ServerStamp
+ 	if err != nil {
+ 		return ServerInfo{}, err
+ 	}
++	if proxy.easyCrypt != nil && (relay == nil ||
++		proxy.easyCrypt.mode == easyCryptRequire && certInfo.CryptoConstruction != XWingPQ) {
++		return ServerInfo{}, errors.New("Easy Crypt certificate or relay did not satisfy the selected policy")
++	}
+ 	if certInfo.CryptoConstruction == XWingPQ {
+ 		dlog.Noticef("[%v] using the post-quantum X-Wing key exchange", name)
+ 	}
+@@ -872,7 +887,7 @@ func fetchDNSCryptServerInfo(proxy *Proxy, name string, stamp stamps.ServerStamp
+ 		return ServerInfo{}, err
+ 	}
+ 
+-	if certInfo.CryptoConstruction == XSalsa20Poly1305 {
++	if proxy.easyCrypt == nil && certInfo.CryptoConstruction == XSalsa20Poly1305 {
+ 		query := plainNXTestPacket(0xcafe)
+ 		msg, _, _, err := DNSExchange(
+ 			proxy,
+@@ -912,6 +927,8 @@ func fetchDNSCryptServerInfo(proxy *Proxy, name string, stamp stamps.ServerStamp
+ 		ServerPk:           certInfo.ServerPk,
+ 		SharedKey:          certInfo.SharedKey,
+ 		CryptoConstruction: certInfo.CryptoConstruction,
++		certNotBefore:      certInfo.notBefore,
++		certNotAfter:       certInfo.notAfter,
+ 		PqPublicKey:        certInfo.PqPublicKey,
+ 		PqCertContext:      certInfo.PqCertContext,
+ 		pqSession:          newPqSessionState(certInfo.CryptoConstruction),
+diff --git a/dnscrypt-proxy/xtransport.go b/dnscrypt-proxy/xtransport.go
+index ac1b6c4..9b7a695 100644
+--- a/dnscrypt-proxy/xtransport.go
++++ b/dnscrypt-proxy/xtransport.go
+@@ -84,6 +84,7 @@ type XTransport struct {
+ 	h3Transport              *http3.Transport
+ 	keepAlive                time.Duration
+ 	timeout                  time.Duration
++	noSystemDNS              bool
+ 	cachedIPs                CachedIPs
+ 	altSupport               AltSupport
+ 	internalResolvers        []string
+@@ -318,6 +319,9 @@ func (xTransport *XTransport) rebuildTransport() {
+ 				targets = append(targets, formatEndpoint(ip))
+ 			}
+ 			if len(targets) == 0 {
++				if xTransport.noSystemDNS && ParseIP(host) == nil {
++					return nil, errors.New("Protected bootstrap has no resolved IP for this host")
++				}
+ 				dlog.Debugf("[%s] IP address was not cached in DialContext", host)
+ 				targets = append(targets, formatEndpoint(nil))
+ 			}
+@@ -484,6 +488,9 @@ type udpTarget struct {
+ 				targets = append(targets, buildAddr(ip))
+ 			}
+ 			if len(targets) == 0 {
++				if xTransport.noSystemDNS && ParseIP(host) == nil {
++					return nil, errors.New("Protected bootstrap has no resolved IP for this HTTP/3 host")
++				}
+ 				dlog.Debugf("[%s] IP address was not cached in H3 context", host)
+ 				targets = append(targets, buildAddr(nil))
+ 			}
+@@ -530,6 +537,9 @@ type udpTarget struct {
+ }
+ 
+ func (xTransport *XTransport) resolveUsingSystem(host string, returnIPv4, returnIPv6 bool) ([]net.IP, time.Duration, error) {
++	if xTransport.noSystemDNS {
++		return nil, 0, errors.New("System DNS is disabled for this protected bootstrap")
++	}
+ 	ipa, err := net.LookupIP(host)
+ 	if returnIPv4 && returnIPv6 {
+ 		return ipa, SystemResolverIPTTL, err
+@@ -684,7 +694,7 @@ func (xTransport *XTransport) resolve(host string, returnIPv4, returnIPv6 bool)
+ 			}
+ 		}
+ 	}
+-	if err != nil && xTransport.ignoreSystemDNS {
++	if err != nil && xTransport.ignoreSystemDNS && !xTransport.noSystemDNS {
+ 		dlog.Noticef("Bootstrap resolvers didn't respond - Trying with the system resolver as a last resort")
+ 		ips, ttl, err = xTransport.resolveUsingSystem(host, returnIPv4, returnIPv6)
+ 	}
+@@ -720,6 +730,9 @@ func (xTransport *XTransport) resolveAndUpdateCache(host string) error {
+ 		return err
+ 	}
+ 	if len(selectedIPs) == 0 {
++		if xTransport.noSystemDNS {
++			return errors.New("Protected bootstrap returned no resolved IP")
++		}
+ 		if !xTransport.useIPv4 && xTransport.useIPv6 {
+ 			dlog.Warnf("no IPv6 address found for [%s]", host)
+ 		} else if xTransport.useIPv4 && !xTransport.useIPv6 {
+@@ -749,6 +762,14 @@ func (xTransport *XTransport) Fetch(
+ 		Transport: xTransport.transport,
+ 		Timeout:   timeout,
+ 	}
++	if xTransport.noSystemDNS {
++		if url.Scheme != "https" {
++			return nil, 0, nil, 0, errors.New("Protected bootstrap requires HTTPS")
++		}
++		client.CheckRedirect = func(*http.Request, []*http.Request) error {
++			return errors.New("Redirects are not followed with protected bootstrap")
++		}
++	}
+ 	if certHashes := xTransport.certHashes.Load(); certHashes != nil && len((*certHashes)[certHashesHostKey(url.Host)]) > 0 {
+ 		// The other host's certificate wouldn't be checked against these hashes
+ 		client.CheckRedirect = func(*http.Request, []*http.Request) error {

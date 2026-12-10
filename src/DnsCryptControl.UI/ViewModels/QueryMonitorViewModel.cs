@@ -18,11 +18,11 @@ namespace DnsCryptControl.UI.ViewModels;
 
 /// <summary>
 /// The Query Monitor tab (Phase 5e, design 2.5). Streams the proxy's TSV query log into a bounded
-/// in-memory ring buffer via the read-and-shred <see cref="IQueryLogReader"/>, so browsing history at
-/// rest is bounded to one poll interval (IC-QM4). Enabling logging is CONSENT-GATED (IC-QM2): the
+/// in-memory ring buffer via <see cref="IQueryLogReader"/>, which clears consumed active log bytes.
+/// Enabling logging is CONSENT-GATED (IC-QM2): the
 /// command only ARMS a <see cref="PendingLoggingConsent"/>; nothing is written to config until the
-/// view routes the user's confirmation to <see cref="ConfirmEnableAsync"/>. Disabling unsets
-/// <c>query_log.file</c>, stops the poller, and purges the on-disk file (IC-QM5).
+/// view routes the user's confirmation to <see cref="ConfirmEnableAsync"/>. Disabling clears the
+/// captured history and asks the proxy to stop writing. Unconfirmed stops keep discarding owned files.
 ///
 /// <para>Config edits ride the SAME fresh read-modify-write + <see cref="IConfigFileService"/> Save
 /// path the Filtering tab uses — no new IPC verb (IC-2). Pure POCO <see cref="ObservableObject"/>
@@ -73,14 +73,38 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     private readonly IUiDispatcher _ui;
     private readonly IUiStateStore _uiState;
     private readonly IDnsAttributionReader _attribution;
+    private readonly string _queryLogPath;
     private readonly TimeSpan _pollInterval;
     private readonly Func<DateTimeOffset> _clock;
 
-    /// <summary>Every row ever appended this session (bounded to <see cref="MaxRows"/>), before the
+    /// <summary>The latest <see cref="MaxRows"/> detailed rows, before the
     /// search/action filter. <see cref="Rows"/> is the filtered projection of this.</summary>
     private readonly List<QueryRowViewModel> _allRows = new();
 
+    // Full-capture counts keep one name and number per distinct domain; detail rows are capped at MaxRows.
+    private const int MaxTopDomains = 5;
+    private readonly Dictionary<string, long> _domainCounts = new(StringComparer.Ordinal);
+    private readonly List<string> _leaders = new(MaxTopDomains + 1);
+    private DomainQueryCount[] _topDomains = Array.Empty<DomainQueryCount>();
+    private long _queries;
+    private long _blocked;
+    private long _cloaked;
+    private long _answeredLocally;
+    private long _upstreamLatencySum;
+    private bool _stopRequested;
+    private bool _discardOwnedHistory;
+    private bool _captureNeedsAttention;
+    private string? _applyWarning;
+    private const string CleanupWarning = "Some query-log files could not be removed. Use Stop & clear to retry cleanup.";
+    private const string UnreadableLoggingState = "The configuration could not be read. The proxy's logging state is unknown.";
+    private const string ExternalLoggingState = "The proxy is configured to log to an external destination. Manage it in Configuration. The app leaves those files alone.";
+    private const string UnconfirmedStop = "The proxy may still be writing the app's query log. The app will keep trying to clear its own files while it is open.";
+    private const string UnconfirmedExit = "The proxy may still be writing the app's query log. Closing the app ends its file cleanup.";
     private bool _disposed;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRetryStop))]
+    private bool _externalLoggingConfigured;
 
     /// <summary>The live, filtered rows the view binds (newest last). Rebuilt from <see cref="_allRows"/>
     /// whenever the buffer or a filter changes.</summary>
@@ -95,14 +119,13 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// <summary>True while the tab is the active/selected one. Does NOT gate the poller: the read-and-shred
     /// loop runs whenever <see cref="LoggingEnabled"/> (FIX 1) so at-rest history stays bounded even when
     /// the tab is left. This only gates whether a drained tick is APPENDED to the visible
-    /// <see cref="Rows"/> — an inactive tab still shreds the file, it just discards the rows.</summary>
+    /// <see cref="Rows"/> — an inactive tab still drains the file and updates full-capture counts.</summary>
     [ObservableProperty]
     private bool _isActive;
 
     /// <summary>True while the live view is frozen (Pause). The DISPLAY stops accumulating, but logging
     /// stays ON (config untouched) AND the poller keeps draining+shredding the on-disk file (FIX 1) —
-    /// this is a display freeze, not a disable and not a shred pause. Drained ticks are discarded while
-    /// paused rather than shown.</summary>
+    /// the detail buffer and session counts continue accumulating while the displayed rows are frozen.</summary>
     [ObservableProperty]
     private bool _isPaused;
 
@@ -158,6 +181,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// tick's candidate prune, the pending age-out, and the append stamp every row's window is
     /// anchored to); defaults to <see cref="DateTimeOffset.UtcNow"/>. Exposed only so tests can age
     /// pending rows deterministically (mirrors <see cref="DashboardViewModel"/>'s clock seam).</param>
+    /// <param name="queryLogPath">The capture file path, shared with the reader in test fixtures.</param>
     public QueryMonitorViewModel(
         IConfigFileService configFile,
         IQueryLogReader reader,
@@ -166,7 +190,8 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
         IUiStateStore uiState,
         IDnsAttributionReader attributionReader,
         TimeSpan? pollInterval = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        string? queryLogPath = null)
     {
         ArgumentNullException.ThrowIfNull(configFile);
         ArgumentNullException.ThrowIfNull(reader);
@@ -180,6 +205,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
         _ui = ui;
         _uiState = uiState;
         _attribution = attributionReader;
+        _queryLogPath = queryLogPath ?? UiPaths.QueryLogFile;
         _pollInterval = pollInterval ?? DefaultPollInterval;
         _clock = clock ?? (static () => DateTimeOffset.UtcNow);
 
@@ -280,53 +306,54 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// config (a prior session that did not clean up, or a crash), the LocalSystem proxy keeps appending
     /// the user's full browsing history to the on-disk log — UNSHREDDED — the entire time the app is closed.
     ///
-    /// <para>So at every launch this reads the config and, if <c>query_log.file</c> is currently SET, treats
-    /// it as an anomaly and HARD-RESETS logging to OFF: it reflects the on-disk truth (logging on) then runs
-    /// the guard-free disable body (<see cref="PerformDisableAsync"/>), which unsets <c>query_log.file</c>
-    /// (stopping the proxy from writing), stops the poller, PURGES any accumulated on-disk history, and
-    /// clears the view. If the key is not set, logging is simply OFF and the poller stays stopped. Net:
-    /// logging is ALWAYS off at launch and any at-rest history is purged. Fail-closed — never throws.</para>
+    /// <para>At launch, reset an app-owned <c>query_log.file</c> left by a prior session and purge
+    /// its files. If the reset cannot be confirmed, discard owned history without resuming capture.
+    /// Report external destinations without changing their configuration or files.</para>
     /// </summary>
     public async Task InitializeAtLaunchAsync(CancellationToken ct)
     {
+        if (_disposed) return;
         try
         {
-            var leftoverEnabled = await Task.Run(LoadLoggingEnabled, ct).ConfigureAwait(false);
+            var destination = await Task.Run(LoadLoggingDestination, ct).ConfigureAwait(false);
 
-            if (!leftoverEnabled)
+            if (destination != LoggingDestination.Owned)
             {
-                // Stock/off config — nothing to reset. Publish the coherent OFF state and leave the poller
-                // stopped (it is already idle at construction, but reconcile to be explicit).
-                _ui.Post(() =>
-                {
-                    LoggingEnabled = false;
-                    LoggingOnBanner = null;
-                    ConfigError = null;
-                    ReconcilePoller();
-                });
+                _ui.Post(() => ApplyLaunchDestination(destination));
                 return;
             }
 
-            // A leftover-enabled config: the proxy has been appending browsing history while the app was
-            // closed. Reflect the on-disk truth (logging IS on in the config) so that if the reset write
-            // fails to land, the VM honestly shows "on" with the shredder stopped + a surfaced error —
-            // fail-closed. Then run the GUARD-FREE disable body directly: unset the key, stop the poller,
-            // purge the file, clear the view. We call PerformDisableAsync rather than DisableAsync so we do
-            // NOT depend on a racily-queued LoggingEnabled=true reaching the guard first (the production
-            // dispatcher posts are async/BeginInvoke — the guard could read the stale false and no-op).
+            // The app's destination was left configured by a previous session. Reset it without
+            // depending on the asynchronous dispatcher to publish LoggingEnabled before the stop.
             _ui.Post(() =>
             {
+                if (_disposed) return;
                 LoggingEnabled = true;
-                LoggingOnBanner = LoggingOnBannerText;
             });
-            await PerformDisableAsync(ct).ConfigureAwait(false);
+            await PerformDisableAsync(ct, knownOwnedAtLaunch: true).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            // Fail-closed: a canceled token must not escape (contract: never throws). Leave logging shown
-            // OFF — the safe display for a browsing-history recorder.
-            _ui.Post(() => LoggingEnabled = false);
+            _ui.Post(() => ApplyLaunchDestination(LoggingDestination.Unknown));
         }
+    }
+
+    private void ApplyLaunchDestination(LoggingDestination destination)
+    {
+        if (_disposed) return;
+        _discardOwnedHistory = destination == LoggingDestination.Unknown;
+        _stopRequested = _discardOwnedHistory;
+        LoggingEnabled = false;
+        ExternalLoggingConfigured = destination == LoggingDestination.External;
+        LoggingOnBanner = null;
+        ResetCapture();
+        UpdateCleanupWarning(PurgeOwnedFiles(), destination switch
+        {
+            LoggingDestination.External => ExternalLoggingState,
+            LoggingDestination.Unknown => UnreadableLoggingState,
+            _ => null,
+        });
+        ReconcilePoller();
     }
 
     // --------------------------------------------------------------- load
@@ -339,7 +366,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     ///
     /// <para>This is the TAB-ACTIVATE read (called on selecting the tab): it only READS the config and
     /// RECONCILES the poller to what it finds. It must NOT fight <see cref="InitializeAtLaunchAsync"/> —
-    /// after the launch reset has run, <c>query_log.file</c> is unset, so this reads OFF and is a no-op.
+    /// after a successful launch reset this reads OFF and verifies that the owned log files are gone.
     /// And because it derives state purely from the on-disk config, an IN-SESSION enable (which HAS written
     /// <c>query_log.file</c>) reads back as ON here — so re-activating the tab never re-disables a live
     /// in-session enable; it just re-derives the same ON state and re-reconciles the (already running)
@@ -347,20 +374,45 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// </summary>
     public async Task LoadAsync(CancellationToken ct)
     {
-        var enabled = await Task.Run(LoadLoggingEnabled, ct).ConfigureAwait(false);
+        var epoch = _attributionEpoch;
+        var destination = await Task.Run(LoadLoggingDestination, ct).ConfigureAwait(false);
 
         _ui.Post(() =>
         {
-            LoggingEnabled = enabled;
-            LoggingOnBanner = enabled ? LoggingOnBannerText : null;
-            ConfigError = null;
+            // A tab read started before a stop or new consent cannot resurrect the previous capture.
+            if (_disposed || IsBusy || epoch != _attributionEpoch) return;
+            var wasOwned = LoggingEnabled;
+            LoggingEnabled = destination == LoggingDestination.Owned;
+            ExternalLoggingConfigured = destination == LoggingDestination.External;
+            LoggingOnBanner = LoggingActive ? LoggingOnBannerText : null;
+            if (LoggingEnabled && !_stopRequested)
+            {
+                ConfigError = _applyWarning;
+                SetCaptureNeedsAttention(_applyWarning is not null);
+            }
+            else
+            {
+                if (wasOwned && destination is LoggingDestination.Unknown or LoggingDestination.External)
+                {
+                    _discardOwnedHistory = true;
+                    _stopRequested = true;
+                }
+                ResetCapture();
+                var stopError = destination switch
+                {
+                    LoggingDestination.External => ExternalLoggingState,
+                    LoggingDestination.Unknown => UnreadableLoggingState,
+                    _ => _applyWarning,
+                };
+                if (LoggingEnabled && stopError is null)
+                    stopError = "Logging is still enabled in the configuration. Use Stop & clear to retry.";
+                UpdateCleanupWarning(PurgeOwnedFiles(), stopError);
+            }
             ReconcilePoller();
         });
     }
 
-    /// <summary>Off-thread: read the config and report whether <c>query_log.file</c> is set to a
-    /// non-empty value. Never throws — any fault reads as "off".</summary>
-    private bool LoadLoggingEnabled()
+    private LoggingDestination LoadLoggingDestination()
     {
         ConfigLoadResult load;
         try
@@ -371,12 +423,12 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
         {
             // Fail-closed: an unreadable config shows logging OFF (never a false "on"). CA1031 is
             // suppressed for this file in .editorconfig (safety concern for this OPSEC tool).
-            return false;
+            return LoggingDestination.Unknown;
         }
 
         if (!load.Success || load.Text is null)
         {
-            return false;
+            return LoggingDestination.Unknown;
         }
 
         TomlConfigDocument doc;
@@ -386,15 +438,35 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
         }
         catch (Exception)
         {
-            return false;
+            return LoggingDestination.Unknown;
         }
 
         if (doc.HasErrors)
         {
-            return false;
+            return LoggingDestination.Unknown;
         }
 
-        return doc.TryGetString("query_log.file", out var value) && !string.IsNullOrEmpty(value);
+        return ClassifyLoggingDestination(doc);
+    }
+
+    private LoggingDestination ClassifyLoggingDestination(TomlConfigDocument doc)
+    {
+        var raw = doc.GetRaw("query_log.file");
+        if (raw is null or "")
+            return LoggingDestination.Off;
+        if (raw is not string path)
+            return LoggingDestination.Unknown;
+        try
+        {
+            if (Path.IsPathFullyQualified(path) &&
+                string.Equals(Path.GetFullPath(path), Path.GetFullPath(_queryLogPath), StringComparison.OrdinalIgnoreCase))
+                return LoggingDestination.Owned;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return LoggingDestination.Unknown;
+        }
+        return LoggingDestination.External;
     }
 
     // --------------------------------------------------------------- enable (consent-gated, IC-QM2)
@@ -407,12 +479,13 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// </summary>
     public void RequestEnable()
     {
-        if (IsBusy || LoggingEnabled || PendingLoggingConsent is not null)
+        if (_disposed || IsBusy || LoggingEnabled || _discardOwnedHistory ||
+            ExternalLoggingConfigured || PendingLoggingConsent is not null)
         {
             return;
         }
 
-        PendingLoggingConsent = new LoggingConsentRequest(UiPaths.QueryLogFile);
+        PendingLoggingConsent = new LoggingConsentRequest(_queryLogPath);
     }
 
     /// <summary>Cancels the pending enable consent — clears the request and writes nothing (IC-QM2).</summary>
@@ -427,14 +500,19 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// </summary>
     public async Task ConfirmEnableAsync(CancellationToken ct)
     {
-        if (PendingLoggingConsent is null || IsBusy)
+        if (_disposed || PendingLoggingConsent is null || IsBusy)
         {
             return;
         }
 
         PendingLoggingConsent = null;
+        if (_discardOwnedHistory || ExternalLoggingConfigured)
+        {
+            return;
+        }
         IsBusy = true;
         ConfigError = null;
+        ResetCapture();
         try
         {
             var outcome = await Task.Run(
@@ -444,17 +522,39 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
                     // On a fresh profile %LOCALAPPDATA%\DnsCryptControl may not exist yet; without it the
                     // LocalSystem proxy is aimed at a file whose directory is missing and logging silently
                     // produces nothing. A create failure surfaces as a typed ConfigError (never throws).
-                    Directory.CreateDirectory(Path.GetDirectoryName(UiPaths.QueryLogFile)!);
-                    doc.SetString("query_log.file", UiPaths.QueryLogFile);
+                    Directory.CreateDirectory(Path.GetDirectoryName(_queryLogPath)!);
+                    doc.SetString("query_log.file", _queryLogPath);
                     doc.SetString("query_log.format", "tsv");
                 }),
                 ct).ConfigureAwait(false);
 
-            var landing = await ApplyConfigWriteAsync(outcome, ct).ConfigureAwait(false);
-            if (landing != ConfigWriteLanding.NotWritten)
+            if (outcome.Success && !_reader.Purge())
             {
                 _ui.Post(() =>
                 {
+                    if (!_disposed) UpdateCleanupWarning(false, _applyWarning);
+                });
+                return;
+            }
+            var landing = await ApplyConfigWriteAsync(outcome, ct).ConfigureAwait(false);
+            if (landing == ConfigWriteLanding.External)
+            {
+                _ui.Post(() =>
+                {
+                    if (_disposed) return;
+                    ExternalLoggingConfigured = true;
+                    UpdateCleanupWarning(true, ExternalLoggingState);
+                });
+            }
+            else if (landing is ConfigWriteLanding.Applied or ConfigWriteLanding.LandedUnconfirmed)
+            {
+                _ui.Post(() =>
+                {
+                    if (_disposed) return;
+                    _stopRequested = false;
+                    _discardOwnedHistory = false;
+                    _applyWarning = landing == ConfigWriteLanding.LandedUnconfirmed ? ConfigError : null;
+                    SetCaptureNeedsAttention(_applyWarning is not null);
                     LoggingEnabled = true;
                     LoggingOnBanner = LoggingOnBannerText;
                     IsPaused = false;
@@ -478,22 +578,19 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     // --------------------------------------------------------------- disable (IC-QM5)
 
     /// <summary>
-    /// Disables logging (IC-QM5, "Stop &amp; clear"): unsets <c>query_log.file</c> via the same Save path
-    /// (so the proxy stops writing), stops the poller, PURGES the on-disk file, and CLEARS the in-memory
-    /// buffer so the displayed history disappears (FIX 2). Disable ALWAYS intends to stop: the poller
-    /// stays STOPPED and the file is purged even if the config write did not land (fail-closed) — we do
-    /// NOT resurrect the poller on a failed disable (FIX 4). Flips <see cref="LoggingEnabled"/> off only
-    /// on a landed write; a failed write leaves logging shown as on but with the shredder stopped and a
-    /// surfaced <see cref="ConfigError"/>. No-op while busy or already disabled. Never throws.
+    /// Clears capture data immediately and requests that the proxy stop app-owned logging. Until
+    /// the helper confirms the stop, the poller only discards owned files.
     /// </summary>
     public Task DisableAsync(CancellationToken ct)
     {
-        if (IsBusy || !LoggingEnabled)
+        if (_disposed || IsBusy || ExternalLoggingConfigured ||
+            (!LoggingEnabled && !CaptureNeedsAttention && !_discardOwnedHistory))
         {
             return Task.CompletedTask;
         }
 
-        return PerformDisableAsync(ct);
+        return PerformDisableAsync(ct,
+            retryFileCleanup: !_discardOwnedHistory && !LoggingEnabled && ConfigError == CleanupWarning);
     }
 
     /// <summary>
@@ -502,24 +599,43 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// (the per-session launch reset). Kept separate from the guard so the launch reset can force the
     /// teardown WITHOUT the fragile dance of transiently flipping <see cref="LoggingEnabled"/> on through
     /// the (async, BeginInvoke-queued) dispatcher just to satisfy a guard it would then read back. Unsets
-    /// <c>query_log.file</c>, stops the poller, purges the on-disk file, and clears the view. Fail-closed.
+    /// <c>query_log.file</c> when owned by the app, purges the owned files, and clears the view.
     /// </summary>
-    private async Task PerformDisableAsync(CancellationToken ct)
+    private async Task PerformDisableAsync(CancellationToken ct, bool retryFileCleanup = false, bool knownOwnedAtLaunch = false)
     {
         IsBusy = true;
         ConfigError = null;
-        // Stop the live tail immediately — the file must stop being read/shredded before we purge it. On
-        // the disable path the poller stays stopped regardless of the write outcome (FIX 4): there is no
-        // ReconcilePoller in the finally that could resurrect it while LoggingEnabled is still true.
-        _poller.StopPolling();
+        var mayHaveOwnedWriter = knownOwnedAtLaunch || _discardOwnedHistory || LoggingEnabled;
+        _stopRequested = true;
+        _discardOwnedHistory = !retryFileCleanup;
+        _applyWarning = null;
+        _ui.Post(() =>
+        {
+            if (_disposed) return;
+            SetCaptureNeedsAttention(true);
+            ResetCapture();
+            ReconcilePoller();
+        });
+        var stopConfirmed = false;
+        var external = false;
         try
         {
+            // A locked file can outlive a confirmed stop. Purge it without restarting a
+            // working proxy if a fresh read still shows logging disabled.
+            if (retryFileCleanup && await Task.Run(LoadLoggingDestination, ct).ConfigureAwait(false) == LoggingDestination.Off)
+            {
+                stopConfirmed = true;
+                return;
+            }
+
             var outcome = await Task.Run(
                 () => WriteConfig(edit: doc => doc.RemoveKey("query_log.file")),
                 ct).ConfigureAwait(false);
 
             var landing = await ApplyConfigWriteAsync(outcome, ct).ConfigureAwait(false);
-            if (landing != ConfigWriteLanding.NotWritten)
+            stopConfirmed = landing == ConfigWriteLanding.Applied;
+            external = landing == ConfigWriteLanding.External;
+            if (landing is ConfigWriteLanding.Applied or ConfigWriteLanding.LandedUnconfirmed)
             {
                 // The bytes are on disk, so logging is off IN THE CONFIG regardless of whether the proxy
                 // confirmed the restart. Flip the flag off either way (FIX MED-2) — but when the restart
@@ -529,6 +645,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
                 var unconfirmed = landing == ConfigWriteLanding.LandedUnconfirmed;
                 _ui.Post(() =>
                 {
+                    if (_disposed) return;
                     LoggingEnabled = false;
                     LoggingOnBanner = null;
                     HadReadError = false;
@@ -541,38 +658,29 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
                 });
             }
 
-            // Purge the on-disk residue regardless of the config outcome: even if the write was lost, the
-            // last ≤1-interval of bytes should not be left at rest. Idempotent + fail-closed (IC-QM5).
-            _reader.Purge();
-
-            // "Stop & clear" (FIX 2): also drop the in-memory buffer so the displayed browsing history
-            // disappears when the user stops. Runs regardless of the write outcome — the user asked to
-            // clear, and the buffered rows are the on-screen residue. ClearView also drops the
-            // domain→process attribution lookup (the same residue, one join away from the rows) and
-            // the late-binding pending list (no tick will ever age it out once the poller stops), and
-            // the poll cursor rewinds to 0 so a FRESH consent starts a fresh cursor — the helper's
-            // ring is likewise cleared when its capture session stops, so nothing replays. ClearView
-            // also moves the attribution epoch on, so a fetch still in flight right now is dropped
-            // when it lands — it can neither refill the lookup nor un-rewind this cursor.
-            _ui.Post(() =>
-            {
-                _attributionAfterSeq = 0;
-                ClearView();
-            });
         }
         catch (OperationCanceledException)
         {
-            // A canceled token (e.g. Task.Run on an already-canceled ct) must NOT escape — the contract
-            // is "never throws". The poller is already stopped above and we do NOT resurrect it (disable
-            // always intends to stop); surface a benign note and fail closed with the shredder off (FIX 4).
-            _ui.Post(() => ConfigError = "stopping logging was canceled — logging left unchanged.");
+            _ui.Post(() =>
+            {
+                if (!_disposed) ConfigError = "Stopping query logging was canceled before the proxy confirmed the stop.";
+            });
         }
         finally
         {
-            // NB: no ReconcilePoller here (FIX 4) — the poller must stay STOPPED on the disable path even
-            // when the config write did not land (LoggingEnabled still true), so the shredder does not
-            // restart itself against a file we are trying to stop and purge.
-            _ui.Post(() => IsBusy = false);
+            _ui.Post(() =>
+            {
+                if (_disposed) return;
+                _discardOwnedHistory = !stopConfirmed && (!external || mayHaveOwnedWriter);
+                ExternalLoggingConfigured = external;
+                if (external) LoggingEnabled = false;
+                _applyWarning = ConfigError;
+                LoggingOnBanner = null;
+                HadReadError = false;
+                UpdateCleanupWarning(PurgeOwnedFiles(), external ? ExternalLoggingState : _applyWarning);
+                IsBusy = false;
+                ReconcilePoller();
+            });
         }
     }
 
@@ -618,6 +726,12 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
                 "the on-disk config has TOML errors — fix it in the Configuration tab first.");
         }
 
+        var destination = ClassifyLoggingDestination(doc);
+        if (destination == LoggingDestination.External)
+            return ConfigWriteResult.ExternallyManaged;
+        if (destination == LoggingDestination.Unknown)
+            return ConfigWriteResult.Failed(UnreadableLoggingState);
+
         try
         {
             edit(doc);
@@ -634,11 +748,13 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// and maps the outcome onto <see cref="ConfigError"/>. Returns a <see cref="ConfigWriteLanding"/>
     /// describing whether the bytes LANDED (Applied / RestartFailed / ProxyRejected — the config is on
     /// disk) and, when landed, whether the proxy CONFIRMED the change (Applied) or the restart was
-    /// unverified (RestartFailed / ProxyRejected). Never throws. On the confirmed path it clears
+    /// unverified (RestartFailed / ProxyRejected). Cancellation is observed by the caller. On the confirmed path it clears
     /// <see cref="ConfigError"/>; on the unconfirmed path it posts the generic caveat, which the caller
     /// may overwrite with a path-specific one (e.g. disable, FIX MED-2).</summary>
     private async Task<ConfigWriteLanding> ApplyConfigWriteAsync(ConfigWriteResult prepared, CancellationToken ct)
     {
+        if (prepared.IsExternal)
+            return ConfigWriteLanding.External;
         if (!prepared.Success)
         {
             _ui.Post(() => ConfigError = prepared.Error);
@@ -651,6 +767,10 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
             outcome = await _configFile
                 .SaveAndApplyAsync(prepared.CandidateText!, prepared.BaseSha256!, ct)
                 .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -686,14 +806,8 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     // --------------------------------------------------------------- poller lifecycle
 
     /// <summary>
-    /// Starts the poller iff <see cref="LoggingEnabled"/>; stops it otherwise. The poller is gated ONLY
-    /// on logging being on — NOT on the tab being active or paused (FIX 1, the OPSEC-critical one): while
-    /// the proxy is writing browsing history to the on-disk log, the read-and-shred loop MUST keep
-    /// draining+truncating it even when the user has left the tab, otherwise unbounded at-rest history
-    /// accumulates. The tab-active/paused state only gates whether a drained tick is APPENDED to the
-    /// visible <see cref="Rows"/> (see <see cref="OnPollerTick"/>) — every tick still shreds the file.
-    /// Idempotent-safe: <see cref="IQueryPoller.StartPolling"/> restarts cleanly and
-    /// <see cref="IQueryPoller.StopPolling"/> is a no-op when idle.
+    /// Runs while capture is active or an app-owned writer may still be running after Stop.
+    /// Tab selection and Pause only control the visible stream.
     /// </summary>
     private void ReconcilePoller()
     {
@@ -702,7 +816,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
             return;
         }
 
-        if (LoggingEnabled)
+        if (LoggingActive || _discardOwnedHistory)
         {
             if (!_poller.IsRunning)
             {
@@ -733,8 +847,8 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     partial void OnLoggingEnabledChanged(bool value) => RaiseChanged();
 
     /// <summary>Freezes the live view (Pause) WITHOUT disabling logging AND WITHOUT stopping the poller:
-    /// the read-and-shred loop keeps draining+truncating the on-disk log (so at-rest history stays
-    /// bounded), but drained ticks are discarded instead of appended to the display while paused (FIX 1).</summary>
+    /// the poller keeps reading queries and clearing consumed active log bytes. Per-domain counts
+    /// continue updating while the visible rows are paused.</summary>
     public void Pause()
     {
         if (IsPaused)
@@ -770,11 +884,52 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     {
         _allRows.Clear();
         Rows.Clear();
+        _domainCounts.Clear();
+        _domainCounts.TrimExcess();
+        _leaders.Clear();
+        _topDomains = Array.Empty<DomainQueryCount>();
+        _queries = _blocked = _cloaked = _answeredLocally = _upstreamLatencySum = 0;
         _attributionsByName.Clear();
         _pendingAttributions.Clear();
         _attributionEpoch++; // a fetch still in flight now belongs to the cleared session: drop it.
+        HadReadError = false;
+        SearchText = string.Empty;
+        ActionFilter = QueryActionFilter.All;
         RefreshCounts();
         RaiseChanged();   // Phase 5i: reset the session aggregates + notify consumers (the Dashboard clears too).
+    }
+
+    private void ResetCapture()
+    {
+        _attributionAfterSeq = 0;
+        IsPaused = false;
+        ClearView();
+    }
+
+    private void UpdateCleanupWarning(bool clean, string? otherError)
+    {
+        if (_discardOwnedHistory)
+            otherError = string.Join(" ", otherError, _disposed ? UnconfirmedExit : UnconfirmedStop).TrimStart();
+        ConfigError = clean ? otherError : string.Join(" ", otherError, CleanupWarning).TrimStart();
+        SetCaptureNeedsAttention(!clean || otherError is not null);
+    }
+
+    // A custom destination can itself use a name that resembles an app-owned rotation.
+    private bool PurgeOwnedFiles() => _reader.Purge(includeRotations: !ExternalLoggingConfigured);
+
+    public bool CaptureNeedsAttention => _captureNeedsAttention;
+
+    public bool CanRetryStop => CaptureNeedsAttention && !ExternalLoggingConfigured;
+
+    internal bool NeedsOwnedStopOnExit => LoggingEnabled || _discardOwnedHistory;
+
+    private void SetCaptureNeedsAttention(bool value)
+    {
+        if (SetProperty(ref _captureNeedsAttention, value, nameof(CaptureNeedsAttention)))
+        {
+            OnPropertyChanged(nameof(CanRetryStop));
+            RaiseChanged();
+        }
     }
 
     // --------------------------------------------------------------- IQueryLogSession (Phase 5i)
@@ -783,15 +938,27 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     public event EventHandler? Changed;
 
     /// <inheritdoc/>
-    public bool LoggingActive => LoggingEnabled;
+    public bool LoggingActive => LoggingEnabled && !_stopRequested && !_disposed;
 
     /// <inheritdoc/>
-    public QueryLogStats Stats { get; private set; } = QueryLogStats.Empty;
+    public QueryLogStats Stats
+    {
+        get
+        {
+            if (!LoggingActive) return QueryLogStats.Empty;
+            var upstream = _queries - _answeredLocally;
+            return new(_queries, _blocked, _cloaked, _answeredLocally, upstream,
+                upstream == 0 ? 0 : (int)(_upstreamLatencySum / upstream));
+        }
+    }
+
+    /// <inheritdoc/>
+    public IReadOnlyList<DomainQueryCount> TopDomains => LoggingActive ? _topDomains : Array.Empty<DomainQueryCount>();
 
     /// <inheritdoc/>
     public IReadOnlyList<QueryRowViewModel> RecentRows(int max)
     {
-        if (max <= 0 || _allRows.Count == 0)
+        if (!LoggingActive || max <= 0 || _allRows.Count == 0)
         {
             return Array.Empty<QueryRowViewModel>();
         }
@@ -801,7 +968,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
         var result = new List<QueryRowViewModel>(Math.Min(max, _allRows.Count));
         for (var i = _allRows.Count - 1; i >= 0 && result.Count < max; i--)
         {
-            if (_allRows[i].Name == DiagnosticsSelfCheckName)
+            if (NormalizeQueryName(_allRows[i].Name) == DiagnosticsSelfCheckName)
             {
                 continue;
             }
@@ -812,62 +979,52 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
         return result;
     }
 
-    /// <summary>Recomputes the content-only session <see cref="Stats"/> over the full buffer, then raises
-    /// <see cref="Changed"/>. Called on every accumulating tick, on ClearView, and when
-    /// <see cref="LoggingEnabled"/> flips — always from a UI-affine context (the poller marshals its
-    /// ticks; enable/disable/load post through <see cref="_ui"/>), so consumers' handlers are UI-safe.</summary>
-    private void RaiseChanged()
-    {
-        RecomputeStats();
-        Changed?.Invoke(this, EventArgs.Empty);
-    }
+    private void RaiseChanged() => Changed?.Invoke(this, EventArgs.Empty);
 
-    /// <summary>Derives the per-session aggregates from the buffer: total, blocked (REJECT+SYNTH), cloaked
-    /// (CLOAK), answered-locally (server == "-": blocks + cloaks + synth + cache), and the mean latency
-    /// over UPSTREAM rows only (locally-answered rows are 0 ms and would drag the average to nothing).</summary>
-    private void RecomputeStats()
+    private void CountQuery(QueryRowViewModel row, string name)
     {
-        var queries = 0;
-        var blocked = 0;
-        var cloaked = 0;
-        var answeredLocally = 0;
-        var upstreamCount = 0;
-        long upstreamLatencySum = 0;
+        if (name == DiagnosticsSelfCheckName)
+            return;
 
-        foreach (var row in _allRows)
+        _queries++;
+        if (row.Severity == QuerySeverity.Blocked)
+            _blocked++;
+        else if (row.Severity == QuerySeverity.Cloaked)
+            _cloaked++;
+
+        if (row.Server == "-")
+            _answeredLocally++;
+        else
+            _upstreamLatencySum += row.DurationMs;
+
+        // A root query has the DNS name ".". A malformed empty field has no domain to rank.
+        if (name.Length == 0)
         {
-            // Dashboard-only filter: exclude the app's own leak self-check probe from the summary counts.
-            if (row.Name == DiagnosticsSelfCheckName)
-            {
-                continue;
-            }
-
-            queries++;
-            switch (row.Severity)
-            {
-                case QuerySeverity.Blocked:
-                    blocked++;
-                    break;
-                case QuerySeverity.Cloaked:
-                    cloaked++;
-                    break;
-                default:
-                    break;
-            }
-
-            if (row.Server == "-")
-            {
-                answeredLocally++;
-            }
-            else
-            {
-                upstreamCount++;
-                upstreamLatencySum += row.DurationMs;
-            }
+            if (row.Name != ".") return;
+            name = ".";
         }
 
-        var avgUpstream = upstreamCount == 0 ? 0 : (int)(upstreamLatencySum / upstreamCount);
-        Stats = new QueryLogStats(queries, blocked, cloaked, answeredLocally, upstreamCount, avgUpstream);
+        _domainCounts.TryGetValue(name, out var previous);
+        var count = _domainCounts[name] = previous + 1;
+
+        // Only this name's count increased. It can move up the short ranking, never down.
+        // Names outside the first five remain counted and can earn a place on a later tick.
+        var index = 0;
+        while (index < _leaders.Count)
+        {
+            var other = _leaders[index];
+            var otherCount = _domainCounts[other];
+            if (count > otherCount || (count == otherCount && string.CompareOrdinal(name, other) <= 0))
+                break;
+            index++;
+        }
+        if (index == MaxTopDomains) return;
+        if (index < _leaders.Count && _leaders[index] == name) return;
+
+        _leaders.Remove(name);
+        _leaders.Insert(index, name);
+        if (_leaders.Count > MaxTopDomains)
+            _leaders.RemoveAt(MaxTopDomains);
     }
 
     // --------------------------------------------------------------- poller tick → drain → buffer
@@ -884,8 +1041,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// pending list and is re-checked when the slow batch lands, within its pending lifetime).
     /// Because a fetch can still be in flight when "Stop &amp; clear" (or any clear) runs, the
     /// batch is merged only after re-checking ON the UI thread that logging is still on AND the
-    /// attribution epoch it was fetched under is still current; otherwise it is dropped whole (no
-    /// merge, no cursor move) — while the drain below runs either way. <c>async void</c> is the
+    /// attribution epoch it was fetched under is still current. A stale callback cannot drain a newer capture. <c>async void</c> is the
     /// event-handler idiom (mirrors the view's Click handlers) and nothing can escape it: the fetch
     /// contract is null-on-failure, and the defensive catch degrades a faulted seam to "no data".
     /// </summary>
@@ -896,10 +1052,16 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
             return;
         }
 
+        if (!LoggingActive)
+        {
+            DiscardAbandonedCapture();
+            return;
+        }
+
         DnsAttributionBatch? batch = null;
         var fetched = false;
         var epoch = _attributionEpoch; // which attribution session this fetch belongs to
-        if (LoggingEnabled && !_attributionFetchInFlight)
+        if (!_attributionFetchInFlight)
         {
             _attributionFetchInFlight = true;
             fetched = true;
@@ -927,25 +1089,36 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
                 // cleared session, and merging it would refill the lookup the clear just emptied and
                 // un-reset the rewound cursor. It is dropped whole: no merge, no cursor move. Logging
                 // being on again (a quick re-enable) is not enough — the epoch must match too.
-                if (batch is not null && LoggingEnabled && epoch == _attributionEpoch)
+                if (batch is not null && LoggingActive && epoch == _attributionEpoch)
                 {
                     _attributionAfterSeq = batch.LastSeq;
                     MergeAttributions(batch.Entries);
                 }
             }
 
-            // The shredder is never gated or delayed by any of the above.
-            DrainTick();
+            // A stale callback leaves a newly started capture's file for its own poller.
+            if (LoggingActive && epoch == _attributionEpoch)
+                DrainTick();
+            else if (!LoggingActive)
+                DiscardAbandonedCapture();
         });
     }
 
+    private void DiscardAbandonedCapture()
+    {
+        if (!_discardOwnedHistory) return;
+
+        // Only truncate or unlink the fixed owned files. Never parse or request attribution here.
+        var clean = PurgeOwnedFiles();
+        if (!IsBusy)
+            UpdateCleanupWarning(clean, ExternalLoggingConfigured ? ExternalLoggingState : _applyWarning);
+    }
+
     /// <summary>
-    /// The drain/append tick body. ALWAYS drains the reader (read-and-shred) while running — this is the
-    /// load-bearing OPSEC behaviour (FIX 1): the on-disk log is truncated every tick for as long as
-    /// logging is on, even when the tab is inactive or paused, so browsing history at rest never
-    /// accumulates past ~1 interval. The DISPLAY is what's gated: the drained rows are only appended to
+    /// The drain/append tick body. Reads queries and clears consumed active log bytes while capture is
+    /// running, including when the tab is inactive or paused. The drained rows are only shown in
     /// the visible <see cref="Rows"/> when <see cref="IsActive"/> AND not <see cref="IsPaused"/>;
-    /// otherwise they are DISCARDED (still shredded, just not shown). Fail-closed by contract — the
+    /// the underlying capture and its counts continue regardless of the selected tab. Fail-closed by contract — the
     /// reader never throws; a read error only surfaces as <see cref="HadReadError"/>. Runs UI-affine
     /// (posted through <see cref="_ui"/> by <see cref="OnPollerTick"/>), so it touches
     /// <see cref="Rows"/> directly.
@@ -956,20 +1129,21 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
     /// lookup <see cref="OnPollerTick"/> has just merged this tick's batch into, and BEFORE the
     /// nothing-drained early return — the batch that completes a row usually lands on a tick that
     /// drains nothing new. Each new row is then correlated at append exactly as before; one left at
-    /// <see cref="UnknownAppLabel"/> joins the pending list. A tick that lands while logging is OFF
-    /// (one already in flight when "Stop &amp; clear" ran) still drains, but appends nothing — the
-    /// buffer, and with it the pending list, only ever accumulates while logging is on.</para>
+    /// <see cref="UnknownAppLabel"/> joins the pending list. Once capture stops, ticks no longer
+    /// read or parse the log.</para>
     /// </summary>
     private void DrainTick()
     {
-        if (_disposed)
+        if (!LoggingActive)
         {
             return;
         }
 
-        // ALWAYS drain (shred the file), regardless of tab-active/paused — this is the shredder.
+        // Keep consuming the active log even when the tab's display is hidden or paused.
         var drained = _reader.Drain();
-        HadReadError = drained.HadReadError;
+        var newReadError = drained.HadReadError && !HadReadError;
+        if (newReadError)
+            HadReadError = true;
 
         // One clock read is this tick's time base: the prune, the pending age-out, and the append
         // stamp (correlation anchor) of every row appended below. Age out stale attribution
@@ -985,15 +1159,8 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
 
         if (drained.Lines.Count == 0)
         {
-            return;
-        }
-
-        // A tick that lands after logging went off (one already in flight when "Stop & clear" ran)
-        // has still shredded above — the drain is never gated — but must not refill a buffer that
-        // exists only while logging is on: rows appended now would outlive the clear, and sit on the
-        // pending list with no tick left to age them out.
-        if (!LoggingEnabled)
-        {
+            if (newReadError)
+                RaiseChanged();
             return;
         }
 
@@ -1008,6 +1175,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
             var key = NormalizeQueryName(line.Name);
             var row = new QueryRowViewModel(line, ResolveAppFor(key, nowMs));
             AppendRow(row);
+            CountQuery(row, key);
             if (row.App == UnknownAppLabel && key.Length > 0)
             {
                 TrackPendingAttribution(row, key, nowMs); // an empty key can never match: no slot.
@@ -1022,7 +1190,7 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
             RefreshView();
         }
 
-        // Notify session consumers (the Dashboard) with fresh aggregates (also recomputes Stats).
+        _topDomains = _leaders.Select(name => new DomainQueryCount(name, _domainCounts[name])).ToArray();
         RaiseChanged();
     }
 
@@ -1418,6 +1586,8 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _discardOwnedHistory |= LoggingEnabled;
         _disposed = true;
         _poller.Tick -= OnPollerTick;
         _poller.StopPolling();
@@ -1426,24 +1596,33 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
             disposablePoller.Dispose();
         }
 
+        LoggingEnabled = false;
+        LoggingOnBanner = null;
+        PendingLoggingConsent = null;
+        ResetCapture();
+        // Exit can block the UI dispatcher while the helper reads a fresh configuration.
+        // Recheck ownership here before touching any file whose rotation ownership is ambiguous.
+        var destination = LoadLoggingDestination();
+        var includeRotations = destination is LoggingDestination.Off or LoggingDestination.Owned;
+        UpdateCleanupWarning(_reader.Purge(includeRotations),
+            destination == LoggingDestination.External ? ExternalLoggingState : _applyWarning);
         GC.SuppressFinalize(this);
     }
 
     // --------------------------------------------------------------- static text + support types
 
-    /// <summary>The honesty banner text shown while logging is ON (design 2.5). States plainly that the
-    /// on-disk log is continuously shredded while logging is on — NOT only when you are viewing the tab
-    /// (FIX 1) — that entries are kept only in memory, and that logging is PER-SESSION (FIX HIGH-1): it
-    /// turns off when you stop it OR close the app, and is off again next launch.</summary>
+    /// <summary>Explains active capture, rotation retention and how the user can confirm cleanup.</summary>
     public const string LoggingOnBannerText =
-        "Query logging is ON — this records every domain you look up. While logging is on, the on-disk " +
-        "log is continuously shredded (even when you leave this tab) and entries are kept only in memory. " +
-        "Logging is per-session: it turns off when you stop it or close the app, and starts off again next launch.";
+        "Query logging records the domains you look up. The app clears processed rows from the active log " +
+        "as it reads them. Rotated logs can stay on disk until you choose Stop & clear. Check for warnings " +
+        "before closing. If stopping cannot be confirmed, the proxy may keep recording after the app closes.";
 
     /// <summary>The result of the fresh read-modify-write preparation (analogous to Filtering's
     /// PrepareResult): a ready candidate + fresh sha, or a typed failure reason.</summary>
-    private sealed record ConfigWriteResult(bool Success, string? CandidateText, string? BaseSha256, string? Error)
+    private sealed record ConfigWriteResult(bool Success, string? CandidateText, string? BaseSha256, string? Error, bool IsExternal = false)
     {
+        public static ConfigWriteResult ExternallyManaged { get; } = new(false, null, null, null, IsExternal: true);
+
         public static ConfigWriteResult Ready(string candidate, string sha) => new(true, candidate, sha, null);
 
         public static ConfigWriteResult Failed(string error) => new(false, null, null, error);
@@ -1459,6 +1638,15 @@ public sealed partial class QueryMonitorViewModel : ObservableObject, IDisposabl
         NotWritten,
         Applied,
         LandedUnconfirmed,
+        External,
+    }
+
+    private enum LoggingDestination
+    {
+        Off,
+        Owned,
+        External,
+        Unknown,
     }
 }
 

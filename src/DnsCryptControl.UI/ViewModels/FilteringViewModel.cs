@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using DnsCryptControl.Core.Rules;
+using DnsCryptControl.Core.Security;
 using DnsCryptControl.Core.Toml;
 using DnsCryptControl.Ipc.Serialization;
 using DnsCryptControl.Platform;
@@ -42,8 +43,9 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
     private readonly IConfigFileService _configFile;
     private readonly IRuleFileService _ruleFiles;
     private readonly IUiDispatcher _ui;
+    private volatile bool _appliedCloakPtr;
 
-    private readonly IReadOnlyList<FamilyContext> _families;
+    private readonly List<FamilyContext> _families;
     private readonly Dictionary<RuleFamily, FamilyContext> _byFamily;
 
     /// <summary>Staged config-key edits awaiting Save &amp; apply (IC-9), keyed by config key path.
@@ -54,10 +56,8 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
     private readonly Dictionary<string, object?> _loadedValues = new(StringComparer.Ordinal);
 
     /// <summary>The schedule names defined in the config's <c>[schedules]</c> table, read at Load and
-    /// captured by the names-family editors' cross-family lint augmentor (A5). OrdinalIgnoreCase to
-    /// mirror go-toml's case-folding of the <c>[schedules.&lt;name&gt;]</c> keys. Mutated in place on
-    /// Load (Clear + repopulate) so the augmentor's closure always sees the current set.</summary>
-    private readonly HashSet<string> _definedSchedules = new(StringComparer.OrdinalIgnoreCase);
+    /// used by the names editors. Schedule map keys in dnscrypt-proxy are case-sensitive.</summary>
+    private volatile HashSet<string> _definedSchedules = new(StringComparer.Ordinal);
 
     /// <summary>True while a Load post is repopulating per-family context (file-key value + external
     /// flag): the editors' <c>Rows</c> republish DURING that window would recompute the derived state
@@ -165,7 +165,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
         _ruleFiles = ruleFiles;
         _ui = ui;
 
-        var contexts = new List<FamilyContext>(FamilyDescriptors.Count);
+        var contexts = new List<FamilyContext>(FamilyDescriptors.Length);
         var byKind = codecs.ToDictionary(static c => c.Kind);
         foreach (var descriptor in FamilyDescriptors)
         {
@@ -181,6 +181,8 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
                 ? (Func<string, IReadOnlyList<RuleLintFinding>>)ScheduleLint
                 : null;
 
+            if (codec is CloakRuleFamilyCodec)
+                codec = new CloakRuleFamilyCodec(() => _appliedCloakPtr);
             var editor = new RuleFamilyEditorViewModel(codec, ui, debounceInterval, gate, extraLint);
             contexts.Add(new FamilyContext(descriptor, editor));
         }
@@ -240,14 +242,11 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
             {
                 // A5: refresh the defined-schedule set BEFORE the editors re-parse, so the names
                 // augmentor validates against the freshly-loaded [schedules] table (empty on failure).
-                _definedSchedules.Clear();
-                foreach (var name in snapshot.DefinedSchedules)
-                {
-                    _definedSchedules.Add(name);
-                }
+                _definedSchedules = new HashSet<string>(snapshot.DefinedSchedules, StringComparer.Ordinal);
 
                 if (!snapshot.Success)
                 {
+                    _appliedCloakPtr = false;
                     LoadError = snapshot.Error;
                     LoadFailed = true;
                     ExternalPathBanners = new Dictionary<RuleFamily, string>();
@@ -265,6 +264,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
                 {
                     _loadedValues[key] = value;
                 }
+                _appliedCloakPtr = _loadedValues.GetValueOrDefault("cloak_ptr") is true;
 
                 var externalBanners = new Dictionary<RuleFamily, string>();
                 foreach (var context in _families)
@@ -362,7 +362,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
             // path (case-insensitive, since Windows paths are). Any other non-empty value is an external
             // file we must never overwrite — the family is read-only and we neither read nor write our .txt.
             var isExternal = !string.IsNullOrEmpty(keyValue)
-                && !PathEqualsCanonical(keyValue!, descriptor.CanonicalFullPath);
+                && !IsManagedFamilyPath(keyValue!, descriptor);
 
             string content;
             DateTime? mtime;
@@ -405,7 +405,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
         // (IC-11). Without this, Enable & wire would write an invalid rule file that Save correctly refuses
         // (a fail-open IP, or a startup-breaking cloak/forwarding rule that stops the proxy on the next
         // apply), defeating the strict-lint protection on the primary first-setup button.
-        if (!context.Editor.IsValid)
+        if (family is not (RuleFamily.Forwarding or RuleFamily.Cloaking) && !context.Editor.IsValid)
         {
             _ui.Post(() => FamilyErrors = WithEntry(FamilyErrors, family,
                 "this rule file has invalid (red) lines — fix them before enabling."));
@@ -426,22 +426,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
                     "this rule file changed on disk since you loaded it — reload to review, or Enable again to overwrite it."));
             }
 
-            var content = context.Editor.RawText;
-
-            // (1) the .txt write FIRST — the proxy is never wired to a missing file. The service's
-            // contract is "never throws", but guard anyway so a transport throw degrades to a typed
-            // HelperUnavailable outcome (fail-closed) rather than escaping the try/finally.
-            RuleFileWriteOutcome outcome;
-            try
-            {
-                outcome = await _ruleFiles.WriteRuleFileAsync(context.Descriptor.Kind, content, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                outcome = new RuleFileWriteOutcome(
-                    RuleFileWriteOutcomeKind.HelperUnavailable,
-                    "the save could not be sent to the helper — the rule file may not have been written; reload before retrying.");
-            }
+            var outcome = await WriteFamilyFileAsync(context, enabling: true, ct).ConfigureAwait(false);
 
             if (outcome.Kind != RuleFileWriteOutcomeKind.Applied)
             {
@@ -489,7 +474,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
         }
 
         // A FATAL-lint (Error) raw text must never be sent — mirror the editor's IsValid gate (IC-11).
-        if (!context.Editor.IsValid)
+        if (family is not (RuleFamily.Forwarding or RuleFamily.Cloaking) && !context.Editor.IsValid)
         {
             _ui.Post(() => FamilyErrors = WithEntry(FamilyErrors, family,
                 "this rule file has invalid (red) lines — fix them before saving."));
@@ -507,20 +492,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
                     "this rule file changed on disk since you loaded it — reload to review, or Save again to overwrite it."));
             }
 
-            RuleFileWriteOutcome outcome;
-            try
-            {
-                outcome = await _ruleFiles
-                    .WriteRuleFileAsync(context.Descriptor.Kind, context.Editor.RawText, ct)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // Contract is "never throws", but fail closed if it ever does.
-                outcome = new RuleFileWriteOutcome(
-                    RuleFileWriteOutcomeKind.HelperUnavailable,
-                    "the save could not be sent to the helper — the rule file may not have been written; reload before retrying.");
-            }
+            var outcome = await WriteFamilyFileAsync(context, enabling: false, ct).ConfigureAwait(false);
 
             _ui.Post(() =>
             {
@@ -540,6 +512,81 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
         {
             _ui.Post(() => IsBusy = false);
         }
+    }
+
+    private async Task<RuleFileWriteOutcome> WriteFamilyFileAsync(FamilyContext context, bool enabling, CancellationToken ct)
+    {
+        // Validate and write the same snapshot even if the editor changes during the config read.
+        var content = context.Editor.RawText;
+        var descriptor = context.Descriptor;
+        try
+        {
+            if (descriptor.Kind == RuleFileKind.Forwarding)
+            {
+                bool wiring = enabling || _staged.ContainsKey(descriptor.FileKeyPath);
+                string? error = await Task.Run(() => CheckForwardingWrite(content, descriptor, wiring), ct).ConfigureAwait(false);
+                if (error is not null)
+                    return new RuleFileWriteOutcome(RuleFileWriteOutcomeKind.Rejected, error);
+            }
+            if (descriptor.Kind == RuleFileKind.Cloaking)
+            {
+                string? error = await Task.Run(() => CheckCloakWrite(content, descriptor), ct).ConfigureAwait(false);
+                if (error is not null)
+                    return new RuleFileWriteOutcome(RuleFileWriteOutcomeKind.Rejected, error);
+            }
+            return await _ruleFiles.WriteRuleFileAsync(descriptor.Kind, content, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new RuleFileWriteOutcome(RuleFileWriteOutcomeKind.HelperUnavailable,
+                "the save could not be sent to the helper — the rule file may not have been written; reload before retrying.");
+        }
+    }
+
+    private string? CheckCloakWrite(string content, FamilyDescriptor descriptor)
+    {
+        bool createPtr = false;
+        if (content.Contains(".arpa", StringComparison.OrdinalIgnoreCase))
+        {
+            var fresh = _configFile.Load();
+            var doc = fresh.Success ? TomlConfigDocument.Parse(fresh.Text!) : null;
+            if (doc is null || doc.HasErrors)
+                return "Reload the configuration to check cloak_ptr before saving reverse-name rules.";
+            if (doc.TryGetString(descriptor.FileKeyPath, out var key) && !string.IsNullOrEmpty(key) && !IsManagedFamilyPath(key, descriptor))
+                return "Cloaking now uses an external file. Reload to review its configuration.";
+            createPtr = doc.TryGetBool("cloak_ptr", out bool enabled) && enabled;
+        }
+        return CheckCloakRules(content, createPtr);
+    }
+
+    private static string? CheckCloakRules(string content, bool createPtr)
+    {
+        var error = CloakRuleFile.Parse(content, createPtr).Findings.FirstOrDefault(f => f.Severity == RuleLintSeverity.Error);
+        return error is null ? null : $"Cloaking line {error.LineNumber}: {error.Message}";
+    }
+
+    private string? CheckForwardingWrite(string content, FamilyDescriptor descriptor, bool wiring)
+    {
+        // Validate the captured text on the worker, including pending raw edits and unlisted files.
+        var syntaxError = ForwardRuleFile.ValidateForWrite(content, proxyRulesOnly: false, out var firstProxyLine);
+        if (syntaxError is not null)
+            return $"Forwarding line {syntaxError.LineNumber}: {syntaxError.Message}";
+        if (firstProxyLine is null)
+            return null;
+
+        var fresh = _configFile.Load();
+        var doc = fresh.Success ? TomlConfigDocument.Parse(fresh.Text!) : null;
+        if (doc is null || doc.HasErrors)
+            return "The current configuration could not be read. Reload it to check the proxy setting for forwarding.";
+
+        bool wired = doc.TryGetString(descriptor.FileKeyPath, out var path) && !string.IsNullOrEmpty(path);
+        if (wired && !IsManagedFamilyPath(path!, descriptor))
+            return "Forwarding now uses an external file. Reload to review its configuration.";
+
+        bool hasProxy = doc.TryGetString("proxy", out var proxy) && !string.IsNullOrWhiteSpace(proxy);
+        return (wired || wiring) && !hasProxy
+            ? $"Forwarding line {firstProxyLine}: {ForwardRuleFile.MainProxyRequiredMessage}"
+            : null;
     }
 
     /// <summary>The largest file <see cref="ImportFamilyFileAsync"/> will read: the transport frame
@@ -709,13 +756,8 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
     // ------------------------------------------------- A5: cross-family @schedule validation
 
     /// <summary>
-    /// The names-family lint augmentor (A5): re-parses the family's raw text as a
-    /// <see cref="NameRuleFile"/> and returns a <see cref="RuleLintSeverity.Warning"/> for every
-    /// <c>@schedule</c> reference NOT present in the config's <c>[schedules]</c> table
-    /// (<see cref="_definedSchedules"/>). The proxy silently DROPS a rule whose schedule is undefined
-    /// (it blocks nothing) — a security-relevant silent no-op for a blocking tool — so it must be
-    /// surfaced. Pure/total: no throw, no I/O; runs on the editor's off-thread debounce too. Captured
-    /// once per names editor; reads <see cref="_definedSchedules"/> live so a reload's new set applies.
+    /// Reports missing schedules against the last loaded snapshot. Ordinary rules are skipped
+    /// individually. An undefined regex schedule causes the proxy to reject the entire list.
     /// </summary>
     private IReadOnlyList<RuleLintFinding> ScheduleLint(string rawText) =>
         ScheduleReferences.FindUndefined(NameRuleFile.Parse(rawText), _definedSchedules);
@@ -943,6 +985,22 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
             return PrepareResult.Conflict("the staged changes could not be applied (" + ex.Message + ") — Reload to review.");
         }
 
+        if (ops.Any(op => op.KeyPath is "cloak_ptr" or "cloaking_rules"))
+        {
+            var descriptor = _byFamily[RuleFamily.Cloaking].Descriptor;
+            if (doc.TryGetString(descriptor.FileKeyPath, out var key) && !string.IsNullOrEmpty(key) && IsManagedFamilyPath(key, descriptor))
+            {
+                var file = _ruleFiles.ReadRuleFile(descriptor.Kind);
+                if (file.State == RuleFileState.Unreadable)
+                    return PrepareResult.Conflict("The managed cloaking rules could not be read. Reload before changing their configuration.");
+                if (file.State == RuleFileState.Present && file.Content.Contains(".arpa", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool createPtr = doc.TryGetBool("cloak_ptr", out bool enabled) && enabled;
+                    if (CheckCloakRules(file.Content, createPtr) is { } error)
+                        return PrepareResult.Conflict(error);
+                }
+            }
+        }
         return PrepareResult.Ok(doc.ToText(), fresh.Sha256!);
     }
 
@@ -1011,6 +1069,13 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
 
     private void RemoveDispatchedOps(IReadOnlyList<StagedOp> dispatched)
     {
+        if (dispatched.FirstOrDefault(op => op.KeyPath == "cloak_ptr") is { FinalValue: bool ptr } && ptr != _appliedCloakPtr)
+        {
+            _appliedCloakPtr = ptr;
+            var editor = _byFamily[RuleFamily.Cloaking].Editor;
+            if (editor.RawText.Contains(".arpa", StringComparison.OrdinalIgnoreCase))
+                editor.RefreshValidation();
+        }
         foreach (var op in dispatched)
         {
             if (_staged.TryGetValue(op.KeyPath, out var current) && ReferenceEquals(current, op))
@@ -1091,11 +1156,11 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
 
     // --------------------------------------------------------------- static family metadata
 
-    private static bool PathEqualsCanonical(string value, string canonical) =>
-        string.Equals(
-            value.Trim().TrimEnd('\\', '/'),
-            canonical.TrimEnd('\\', '/'),
-            StringComparison.OrdinalIgnoreCase);
+    private static bool IsManagedFamilyPath(string value, FamilyDescriptor descriptor) =>
+        descriptor.Kind is RuleFileKind.Forwarding or RuleFileKind.Cloaking
+            ? SafePath.IsManagedPath(value, UiPaths.ProgramDataDir, descriptor.CanonicalFullPath)
+            : string.Equals(value.Trim().TrimEnd('\\', '/'), descriptor.CanonicalFullPath.TrimEnd('\\', '/'),
+                StringComparison.OrdinalIgnoreCase);
 
     private static bool IsStale(DateTime? loaded, DateTime? fresh)
     {
@@ -1127,7 +1192,7 @@ public sealed partial class FilteringViewModel : ObservableObject, IDisposable
     /// <c>.txt</c> into the proxy, and our canonical filename/path (the ONLY value we ever write for the
     /// key — never user text, IC-7). The names/IPs families are section-scoped keys; cloaking/forwarding
     /// are top-level keys.</summary>
-    private static readonly IReadOnlyList<FamilyDescriptor> FamilyDescriptors = new[]
+    private static readonly FamilyDescriptor[] FamilyDescriptors = new[]
     {
         new FamilyDescriptor(RuleFamily.BlockedNames, RuleFileKind.BlockedNames,
             "blocked_names.blocked_names_file", "blocked-names.txt"),

@@ -10,6 +10,24 @@ namespace DnsCryptControl.Core.Tests;
 /// </summary>
 public class TomlConfigDocumentMutationTests
 {
+    [Theory]
+    [InlineData("blocked_names_file = 'bad', log_file = 'keep#value'")]
+    [InlineData("log_file = 'keep#value', blocked_names_file = 'bad'")]
+    [InlineData("log_file = 'keep#value', blocked_names_file = 'bad', format = 'tsv'")]
+    public void RemoveKey_handles_an_inline_table_field_without_overwriting_siblings(string fields)
+    {
+        var doc = TomlConfigDocument.Parse("# keep leading\nblocked_names = { " + fields + " } # keep trailing\n");
+        Assert.True(doc.RemoveKey("blocked_names.blocked_names_file"));
+        var text = doc.ToText();
+        var saved = TomlConfigDocument.Parse(text);
+        Assert.False(saved.HasErrors);
+        Assert.Null(saved.GetRaw("blocked_names.blocked_names_file"));
+        Assert.Equal("keep#value", saved.GetRaw("blocked_names.log_file"));
+        Assert.StartsWith("# keep leading\n", text, StringComparison.Ordinal);
+        Assert.Contains("log_file = 'keep#value'", text, StringComparison.Ordinal);
+        Assert.EndsWith("} # keep trailing\n", text, StringComparison.Ordinal);
+    }
+
     // ---------------------------------------------------------------- A1 spike (SetBool)
 
     // Deliberately hostile to model round-tripping: a full-line comment, an inline

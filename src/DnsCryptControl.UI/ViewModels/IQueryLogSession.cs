@@ -6,10 +6,9 @@ namespace DnsCryptControl.UI.ViewModels;
 /// <summary>
 /// The per-session query-log source shared by the Query Monitor tab (which OWNS it — see
 /// <see cref="QueryMonitorViewModel"/>) and the Dashboard (Phase 5i), which reads live counts + recent
-/// queries from it. It exists because there can be exactly ONE read-and-shred reader (a second would
-/// race the truncate and corrupt the log), and because the Dashboard needs data even when the Query
-/// Monitor tab is not the active one. The single bounded in-memory buffer therefore accumulates on every
-/// tick regardless of the active tab, and both surfaces read the same aggregates.
+/// queries from it. One reader owns the file cursor so the Dashboard can use the same data while the
+/// Query Monitor tab is inactive. Detailed rows live in a bounded buffer, while counts cover the full
+/// capture and are discarded together with the detail rows.
 ///
 /// <para>All the per-session, read-and-shred OPSEC invariants (IC-QM1..6: off by default, consent-gated
 /// enable, read-and-shred, purge + clear on disable, hard-reset at launch, no exfil) live on the
@@ -23,9 +22,19 @@ public interface IQueryLogSession
     /// When false, consumers show their off-state and ignore <see cref="Stats"/> / <see cref="RecentRows"/>.</summary>
     bool LoggingActive { get; }
 
-    /// <summary>Content-only aggregates over the current session buffer (never fabricated). All zero when
-    /// logging is off or the buffer is empty.</summary>
+    /// <summary>A stop, cleanup or logging-state check could not confirm the recorder is off and clean.</summary>
+    bool CaptureNeedsAttention { get; }
+
+    /// <summary>A read or rotation error may have made the current capture incomplete.</summary>
+    bool HadReadError { get; }
+
+    /// <summary>Counts for all queries captured since enable or clear, excluding the app's own
+    /// diagnostics lookup. All zero when logging is off.</summary>
     QueryLogStats Stats { get; }
+
+    /// <summary>Up to five exact queried DNS names from this capture, highest count first,
+    /// then ordinal name order for ties. Empty after clearing or stopping capture.</summary>
+    IReadOnlyList<DomainQueryCount> TopDomains { get; }
 
     /// <summary>The most recent <paramref name="max"/> buffered rows, NEWEST FIRST (empty when off/empty).
     /// The LIST is a snapshot copy — safe to enumerate on the UI thread without racing the poller — but
@@ -35,31 +44,31 @@ public interface IQueryLogSession
     IReadOnlyList<QueryRowViewModel> RecentRows(int max);
 
     /// <summary>Raised (on the UI dispatcher, so handlers are UI-affine) whenever the buffer changes or
-    /// <see cref="LoggingActive"/> flips — a consumer re-reads <see cref="LoggingActive"/> /
+    /// <see cref="LoggingActive"/> or <see cref="HadReadError"/> changes. Consumers re-read <see cref="LoggingActive"/> /
     /// <see cref="Stats"/> / <see cref="RecentRows"/> in response. A late-bound App is NOT signalled
     /// here (it changes no aggregate and no membership); the row itself notifies.</summary>
     event EventHandler? Changed;
 }
 
 /// <summary>
-/// Content-only per-session query aggregates (Phase 5i). Every value is a direct count/derivation over
-/// the buffered rows — never estimated. <see cref="AnsweredLocally"/> is the log's literal
+/// Content-only aggregates over all captured queries since enable or clear.
+/// <see cref="AnsweredLocally"/> is the log's literal
 /// "<c>server = "-"</c>" marker: answered without contacting an upstream — blocks + cloaks + synth +
 /// cache hits. (The proxy's TSV has no dedicated cache field, so a "cache hit rate" cannot be shown
 /// honestly; "answered locally" is exactly what the data supports.)
 /// </summary>
-/// <param name="Queries">Total buffered queries this session.</param>
+/// <param name="Queries">Total eligible queries captured this session.</param>
 /// <param name="Blocked">REJECT + SYNTH (matches the Query Monitor's blocked taxonomy).</param>
 /// <param name="Cloaked">CLOAK.</param>
 /// <param name="AnsweredLocally">Rows whose <c>server</c> is "-" (never left this machine).</param>
 /// <param name="UpstreamCount">Rows that went to an upstream server (server != "-").</param>
 /// <param name="AvgUpstreamLatencyMs">Mean duration over upstream rows (0 when there are none).</param>
 public readonly record struct QueryLogStats(
-    int Queries,
-    int Blocked,
-    int Cloaked,
-    int AnsweredLocally,
-    int UpstreamCount,
+    long Queries,
+    long Blocked,
+    long Cloaked,
+    long AnsweredLocally,
+    long UpstreamCount,
     int AvgUpstreamLatencyMs)
 {
     /// <summary>The empty session — every count zero.</summary>
@@ -70,3 +79,6 @@ public readonly record struct QueryLogStats(
     public int AnsweredLocallyPercent =>
         Queries == 0 ? 0 : (int)Math.Round(100.0 * AnsweredLocally / Queries, MidpointRounding.AwayFromZero);
 }
+
+/// <summary>The exact number of captured lookups for a normalized DNS name.</summary>
+public sealed record DomainQueryCount(string Name, long Count);

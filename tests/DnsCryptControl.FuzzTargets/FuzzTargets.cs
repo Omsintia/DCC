@@ -6,6 +6,8 @@ using DnsCryptControl.Core.Stamps;
 using DnsCryptControl.Core.Toml;
 using DnsCryptControl.Ipc.Transport;
 using DnsCryptControl.Service.Supplychain;
+using DnsCryptControl.Service.PostQuantum;
+using DnsCryptControl.Platform;
 
 namespace DnsCryptControl.FuzzTargets;
 
@@ -23,7 +25,7 @@ public static class FuzzDecoders
 {
     /// <summary>The target names (kept in sync with <see cref="Invoke"/> and the run-fuzz.ps1 matrix).</summary>
     public static readonly IReadOnlyList<string> All =
-        new[] { "stamp", "toml", "resolver-list", "querylog", "rule", "minisign", "framing" };
+        new[] { "stamp", "toml", "resolver-list", "querylog", "rule", "minisign", "framing", "dnscrypt-cert" };
 
     /// <summary>Runs one target over the given input bytes. Returns normally on a clean (rejected or accepted)
     /// outcome; throws only when the decoder itself throws (totality break) or an invariant is violated.</summary>
@@ -37,9 +39,36 @@ public static class FuzzDecoders
             case "querylog": QueryLog(data); break;
             case "rule": Rule(data); break;
             case "minisign": Minisign(data); break;
+            case "dnscrypt-cert": Certificate(data); break;
             case "framing": Framing(data); break;
             default: throw new ArgumentOutOfRangeException(nameof(target), target, "unknown fuzz target");
         }
+    }
+
+    private static void Certificate(ReadOnlySpan<byte> data)
+    {
+        if (data.Length > ushort.MaxValue) return;
+        // RFC 8032 test vector 1 public key. No network access from this target.
+        byte[] key = Convert.FromHexString("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        var now = DateTimeOffset.FromUnixTimeSeconds(2_000_000_000);
+        List<byte[]> records;
+        if (data.StartsWith("DNSC"u8))
+            records = [data.ToArray()];
+        else if (!ProviderTxtMessage.TryReadCertificates(ProviderTxtMessage.Question("2.dnscrypt-cert.resolver.test", 0x4321)!, data, out records))
+            return;
+        var result = DnsCryptCertificates.Select(key, records, now);
+        if (result.State == PostQuantumState.Unreachable)
+        {
+            if (result.ValidUntil.HasValue) throw new FuzzInvariantException("Unverified certificate produced a cache lifetime.");
+            return;
+        }
+        if (result.State is not (PostQuantumState.ClassicOnly or PostQuantumState.UsesPostQuantum or PostQuantumState.OffersButNotSelected) ||
+            !result.ValidUntil.HasValue || result.ValidUntil < now)
+            throw new FuzzInvariantException("Invalid certificate selection or expiration.");
+        foreach (var cert in records)
+            if (cert.Length >= 72) Array.Clear(cert, 8, 64);
+        if (DnsCryptCertificates.Select(key, records, now).State != PostQuantumState.Unreachable)
+            throw new FuzzInvariantException("Corrupted signatures produced a capability claim.");
     }
 
     /// <summary>sdns:// decoder - arbitrary attacker text from downloaded resolver lists + pasted config.

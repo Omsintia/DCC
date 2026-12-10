@@ -111,11 +111,25 @@ public class IpcPipeClientTests
     {
         if (!OperatingSystem.IsWindows()) return; // pipe transport is Windows-only
 
-        var client = new IpcPipeClient();
+        var pipe = "DnsCryptControl.Test.Disposed." + Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(
+            pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var stop = new CancellationTokenSource();
+        var connection = server.WaitForConnectionAsync(stop.Token);
+        var client = new IpcPipeClient(pipe, _ => true);
         await client.DisposeAsync();
-        // Sending after dispose must fail closed (null), not throw ObjectDisposedException.
-        var result = await client.SendAsync("{\"Command\":0,\"PayloadJson\":null}", TimeSpan.FromSeconds(1), System.Threading.CancellationToken.None);
-        Assert.Null(result);
+        try
+        {
+            var result = await client.SendAsync("REQ", TimeSpan.FromSeconds(1), CancellationToken.None);
+            Assert.Null(result);
+            Assert.False(connection.IsCompletedSuccessfully, "A disposed client opened the pipe.");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            try { await connection; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
     }
 
     private sealed class AllowVerifier : ICallerVerifier

@@ -81,7 +81,7 @@ internal sealed class RegistryLeakMitigationPolicy : ILeakMitigationPolicy
         catch (Exception ex) when (
             ex is UnauthorizedAccessException
             or System.Security.SecurityException
-            or System.IO.IOException)
+            or System.IO.IOException or System.IO.InvalidDataException)
         {
             return PlatformResult<RebootAdvisory>.Fail(
                 PlatformErrorKind.OperationFailed,
@@ -93,7 +93,7 @@ internal sealed class RegistryLeakMitigationPolicy : ILeakMitigationPolicy
     {
         try
         {
-            var state = _backup.Load();
+            var state = _backup.LoadForMutation();
             var slice = state?.RegistryValues
                 .Where(r => r.ValueName is SmhnrValueName or ParallelValueName)
                 .ToList() ?? new List<RegistryValueBackup>();
@@ -118,10 +118,11 @@ internal sealed class RegistryLeakMitigationPolicy : ILeakMitigationPolicy
             // SaveOrDeleteIfEmpty so the backup file is removed once this is the last slice.
             if (state is not null && slice.Count > 0)
             {
-                var remaining = state.RegistryValues
-                    .Where(r => r.ValueName is not (SmhnrValueName or ParallelValueName))
-                    .ToList();
-                _backup.SaveOrDeleteIfEmpty(state with { RegistryValues = remaining });
+                _backup.UpdateAfterRestore(current => current with
+                {
+                    RegistryValues = current.RegistryValues
+                        .Where(r => r.ValueName is not (SmhnrValueName or ParallelValueName)).ToList()
+                });
             }
 
             // Only restart Dnscache when something was actually reverted; a no-op disable
@@ -132,7 +133,7 @@ internal sealed class RegistryLeakMitigationPolicy : ILeakMitigationPolicy
         catch (Exception ex) when (
             ex is UnauthorizedAccessException
             or System.Security.SecurityException
-            or System.IO.IOException)
+            or System.IO.IOException or System.IO.InvalidDataException)
         {
             return PlatformResult<RebootAdvisory>.Fail(
                 PlatformErrorKind.OperationFailed,

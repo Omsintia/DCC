@@ -1,29 +1,29 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-  Verify a built release directory: the SHA256SUMS manifest matches every file, and the shipped exes are
+  Verify a built release directory: the SHA256SUMS manifest matches every file, and the application images are
   Authenticode-signed by the expected release cert. What a careful downloader (or CI) runs.
 
 .DESCRIPTION
   Two independent checks:
     1. Integrity - recompute each file's SHA-256 and compare to SHA256SUMS (report any mismatch/missing/extra).
-    2. Authenticode - for each shipped exe, assert the embedded signer thumbprint equals the expected release
+    2. Authenticode - for each required image, assert the embedded signer thumbprint equals the expected release
        thumbprint. Status 'Valid' means the cert is trusted on this machine; 'UnknownError' means the
        signature is intact but the self-signed cert is not chain-trusted here (expected off the maintainer's
        box / before the installer imports the .cer) - reported as a note, not a failure. Any other status
        (NotSigned / HashMismatch / NotTrusted) FAILS.
 
-  Exit 0 iff integrity holds AND every exe is signed by the expected cert.
+  Exit 0 iff integrity holds and each required image is signed by the expected cert.
 
 .PARAMETER Path                Release directory (contains SHA256SUMS + the signed exes).
 .PARAMETER ExpectedThumbprint  Expected signer thumbprint. Default: read tools/signing/DnsCryptControl-Release.thumbprint.txt.
-.PARAMETER Exe                 Relative paths of exes to check. Default the UI + helper.
+.PARAMETER Exe                 Relative paths of images to check. Defaults to both apphosts and the managed UI entry point.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Path,
     [string]$ExpectedThumbprint = '',
-    [string[]]$Exe = @('helper/DnsCryptControl.Service.exe', 'ui/DnsCryptControl.UI.exe')
+    [string[]]$Exe = @('helper/DnsCryptControl.Service.exe', 'ui/DnsCryptControl.UI.exe', 'ui/DnsCryptControl.UI.dll')
 )
 
 Set-StrictMode -Version Latest
@@ -83,7 +83,7 @@ else {
 Write-Host "== Authenticode (expect signer $ExpectedThumbprint)" -ForegroundColor Cyan
 foreach ($rel in $Exe) {
     $full = Join-Path $root ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
-    if (-not (Test-Path -LiteralPath $full)) { $failures.Add("exe missing: $rel"); continue }
+    if (-not (Test-Path -LiteralPath $full)) { $failures.Add("image missing: $rel"); continue }
     $sig = Get-AuthenticodeSignature -LiteralPath $full
     $thumb = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { $null }
     if ($thumb -ne $ExpectedThumbprint) {
@@ -102,5 +102,5 @@ if ($failures.Count -gt 0) {
     $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
     exit 1
 }
-Write-Host "VERIFY PASSED - integrity intact + every exe signed by $ExpectedThumbprint." -ForegroundColor Green
+Write-Host "VERIFY PASSED - integrity intact and all required images signed by $ExpectedThumbprint." -ForegroundColor Green
 exit 0

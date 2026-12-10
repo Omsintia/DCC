@@ -1,4 +1,5 @@
 using DnsCryptControl.Ipc;
+using DnsCryptControl.Platform;
 using DnsCryptControl.Ipc.Commands;
 using DnsCryptControl.Platform.Diagnostics;
 
@@ -12,6 +13,11 @@ namespace DnsCryptControl.UI.Services;
 public interface IHelperClient : IAsyncDisposable
 {
     Task<Result<StatusResponse>?> GetStatusAsync(CancellationToken ct);
+    Task<Result<PostQuantumServerResult[]>?> CheckPostQuantumAsync(string[] serverNames, CancellationToken ct)
+        => Task.FromResult<Result<PostQuantumServerResult[]>?>(null);
+
+    Task<Result<EasyCryptProbeResponse>?> ProbeEasyCryptAsync(EasyCryptProbePayload payload, CancellationToken ct)
+        => Task.FromResult<Result<EasyCryptProbeResponse>?>(null);
 
     Task<Result<ProtectionResponse>?> EnableProtectionAsync(bool withKillSwitch, CancellationToken ct);
 
@@ -50,6 +56,10 @@ public interface IHelperClient : IAsyncDisposable
     /// as a failed <see cref="Result"/> with <see cref="IpcErrorCode.Conflict"/>.
     /// Non-generic <see cref="Result"/> response, like FlushDnsCache.</summary>
     Task<Result?> WriteConfigAsync(string tomlText, string baseSha256, CancellationToken ct);
+
+    Task<Result<ConfigApplyResult>?> ApplyConfigAsync(ApplyConfigPayload payload, CancellationToken ct);
+    Task<Result<ConfigApplyResult>?> GetConfigApplyResultAsync(Guid? operationId, CancellationToken ct);
+    Task<Result<ConfigApplyResult>?> RestoreConfigApplyAsync(Guid operationId, CancellationToken ct);
 
     /// <summary>Sends a full rule-file body for the helper to line-validate (per-line cap,
     /// no NUL) and SafePath-confined atomic-write (BE-6, Phase 5d). Unlike

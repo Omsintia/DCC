@@ -13,11 +13,8 @@ namespace DnsCryptControl.Service.Windows;
 /// (<see cref="COMException"/>) retry through netsh. Either backend is idempotent (Remove-before-Add,
 /// no effect if absent), so a COM partial failure followed by a netsh retry cannot corrupt state.</para>
 ///
-/// <para><b>ListNames (detection authority):</b> only the COM backend can enumerate rule names; netsh
-/// text parsing is intentionally not implemented (<see cref="NetshFirewallRuleStore.ListNames"/> throws).
-/// ListNames therefore always goes to COM. <see cref="FirewallKillSwitch.IsKillSwitchActive"/> already
-/// treats a COMException from enumeration as "inactive" (fail-safe for status reporting), so a hard
-/// COM-unavailable environment degrades to "kill switch reported inactive" rather than throwing.</para>
+/// <para>Policy and rule observations use COM exclusively. The netsh fallback can mutate
+/// rules, but its results alone cannot prove enforcement.</para>
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal sealed class ComOrNetshFirewallRuleStore : IFirewallRuleStore
@@ -65,8 +62,12 @@ internal sealed class ComOrNetshFirewallRuleStore : IFirewallRuleStore
         }
     }
 
-    public IReadOnlyCollection<string> ListNames() =>
-        // COM is the sole detection authority (netsh cannot enumerate). FirewallKillSwitch wraps
-        // this call and maps a COMException to "inactive", so no netsh fallback is meaningful here.
-        _com.ListNames();
+    public IReadOnlyCollection<string> ListNames() => _com.ListNames();
+
+    public IReadOnlyCollection<string> ListNamesForEgress() => _com.ListNamesForEgress();
+
+    public bool? CanEnforceLocalRules() => _com.CanEnforceLocalRules();
+
+    public bool AreRulesEffective(IReadOnlyCollection<FirewallRuleDescriptor> rules) =>
+        _com.AreRulesEffective(rules);
 }

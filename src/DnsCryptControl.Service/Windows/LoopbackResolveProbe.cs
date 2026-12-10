@@ -38,7 +38,11 @@ internal static class LoopbackResolveProbe
     /// timing out after <paramref name="timeout"/>. ProxyAnswered is true iff bytes returned, the response
     /// is at least a 12-byte header, the QR bit is set, the transaction id matches, AND RCODE is
     /// NOERROR(0) or NXDOMAIN(3).</summary>
-    internal static ActiveResolveObservation Probe(IPAddress server, int port, string queriedName, TimeSpan timeout)
+    internal static ActiveResolveObservation Probe(IPAddress server, int port, string queriedName, TimeSpan timeout) =>
+        Probe(server, port, queriedName, timeout, requirePositiveAnswer: false);
+
+    internal static ActiveResolveObservation Probe(IPAddress server, int port, string queriedName, TimeSpan timeout,
+        bool requirePositiveAnswer)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentException.ThrowIfNullOrEmpty(queriedName);
@@ -67,6 +71,8 @@ internal static class LoopbackResolveProbe
             // The question section we sent is query[12..] (BuildAQuery emits exactly header + one question);
             // a valid response echoes it byte-for-byte at offset 12.
             var valid = IsValidProxyResponse(buf, id, query.AsSpan(12));
+            if (requirePositiveAnswer && valid)
+                valid = (buf[3] & 0x0F) == 0 && (buf[6] != 0 || buf[7] != 0);
             string detail;
             if (buf.Length >= 12)
             {

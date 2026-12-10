@@ -80,6 +80,15 @@
             </ui:Card>
 
             <!-- BINARY INTEGRITY -->
+            <ui:Card Margin="0,0,0,16">
+                <DockPanel>
+                    <ui:Button DockPanel.Dock="Right" Content="Forget pool consent" Command="{Binding RevokePoolConsentCommand}" Margin="12,0,0,0" />
+                    <StackPanel>
+                        <TextBlock Text="Post-quantum certificate checks" FontWeight="SemiBold" />
+                        <TextBlock Text="{Binding PoolConsentStatus}" TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </DockPanel>
+            </ui:Card>
             <TextBlock Text="BINARY INTEGRITY" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,0,8" />
             <ui:Card Margin="0,0,0,16">
                 <StackPanel>
@@ -123,9 +132,9 @@
 
             <!-- PRIVACY & NETWORK -->
             <TextBlock Text="PRIVACY &amp; NETWORK" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,0,0,8" />
-            <ui:InfoBar Title="Offline by design"
-                        Message="DnsCrypt Control makes no outbound network connections of its own — no update checks, no telemetry. This is enforced at build time: no HTTP client is compiled into the app."
-                        Severity="Success" IsOpen="True" IsClosable="False" Margin="0,0,0,16" />
+            <ui:InfoBar Title="Network privacy"
+                        Message="DnsCryptControl sends no telemetry. Optional latency and post-quantum checks can contact resolvers or relays directly. Those servers can see your IP address."
+                        Severity="Informational" IsOpen="True" IsClosable="False" Margin="0,0,0,16" />
 
             <!-- RESET -->
             <TextBlock Text="RESET" FontSize="11" FontWeight="SemiBold" Foreground="#B42318" Margin="0,0,0,8" />
@@ -164,8 +173,6 @@
                         <Run Text="DnsCrypt Control" FontWeight="SemiBold" />
                         <Run Text="  ·  dnscrypt-proxy " /><Run Text="{Binding ProxyVersion, TargetNullValue='—'}" />
                     </TextBlock>
-                    <TextBlock Text="Local, offline, split-privilege. No network access from this app."
-                               FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0,4,0,0" />
                 </StackPanel>
             </ui:Card>
 

@@ -21,6 +21,7 @@ public partial class SettingsView : UserControl
     {
         if (DataContext is SettingsViewModel vm && vm.RefreshIntegrityCommand.CanExecute(null))
         {
+            vm.RefreshPoolConsent();
             vm.RefreshIntegrityCommand.Execute(null);
         }
     }

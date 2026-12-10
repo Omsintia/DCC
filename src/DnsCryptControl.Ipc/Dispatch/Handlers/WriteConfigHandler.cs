@@ -51,8 +51,7 @@ public sealed class WriteConfigHandler : ICommandHandler
             var message = firstError is null
                 ? "Configuration is invalid."
                 : $"Invalid config: {firstError.KeyPath}: {firstError.Message}";
-            return IpcSerializer.SerializePayload(
-                Result.Fail(IpcErrorCode.ValidationFailed, message));
+            return IpcSerializer.SerializePayload(Result.Fail(IpcErrorCode.ValidationFailed, message));
         }
 
         // P5b-U1 save gate, consulted only for schema-clean candidates (IC-3 ordering) and

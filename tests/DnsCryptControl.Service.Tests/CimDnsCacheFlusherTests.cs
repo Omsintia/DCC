@@ -108,7 +108,7 @@ public class CimDnsCacheFlusherTests
     }
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public void IpconfigBackend_flushesLiveCache()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -118,7 +118,7 @@ public class CimDnsCacheFlusherTests
     }
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public void CimBackend_clearsLiveCache_verifyingClassNameCasing()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -129,7 +129,7 @@ public class CimDnsCacheFlusherTests
     }
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public void CimDnsCacheFlusher_endToEnd_flushesLiveCache()
     {
         if (!OperatingSystem.IsWindows()) return;

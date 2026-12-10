@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.NetworkInformation;
 using DnsCryptControl.Platform;
 using DnsCryptControl.Platform.Diagnostics;
 using DnsCryptControl.Service.Windows;
@@ -128,6 +129,32 @@ public class WindowsDiagnosticsProbeTests
     {
         // An Up adapter with zero DNS servers is not provably loopback-locked → not "all loopback".
         Assert.False(WindowsDiagnosticsProbe.IsLoopbackDns(Array.Empty<IPAddress>()));
+    }
+
+    [Fact]
+    public void A_dnsless_unbound_interface_is_excluded_from_the_DNS_verdict()
+    {
+        var observation = WindowsDiagnosticsProbe.ObserveAdapter("NDIS filter", "Windows filter", OperationalStatus.Up,
+            IpBindings.None, Array.Empty<IPAddress>());
+
+        Assert.Null(observation);
+    }
+
+    [Theory]
+    [InlineData(true, null, false)]
+    [InlineData(true, "::1", true)]
+    [InlineData(true, "2001:db8::1", false)]
+    [InlineData(true, "127.0.0.1", false)]
+    [InlineData(false, "127.0.0.1", false)]
+    [InlineData(false, "192.0.2.1", false)]
+    public void A_bound_or_dns_bearing_interface_contributes_to_the_verdict(bool bound, string? server, bool allLoopback)
+    {
+        var servers = server is null ? Array.Empty<IPAddress>() : new[] { IPAddress.Parse(server) };
+        var bindings = bound ? IpBindings.IPv6 : IpBindings.None;
+        var observation = WindowsDiagnosticsProbe.ObserveAdapter("VPN", "virtual adapter", OperationalStatus.Up, bindings, servers);
+
+        Assert.NotNull(observation);
+        Assert.Equal(allLoopback, observation.DnsAllLoopback);
     }
 
     // Evaluator path: when the observation flag ProxyAnswered=false is injected, the overall
@@ -448,7 +475,7 @@ public class WindowsDiagnosticsProbeTests
     }
 
     [Trait("Category", "ManualIntegration")]
-    [Fact]
+    [DisposableVmFact]
     public void Run_live_onRealBox_producesSnapshot()
     {
         if (!OperatingSystem.IsWindows()) return;

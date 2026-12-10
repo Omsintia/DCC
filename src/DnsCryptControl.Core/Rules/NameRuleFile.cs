@@ -11,12 +11,9 @@ public sealed record NameRuleLine(NameRule Rule) : RuleFileLine;
 
 /// <summary>
 /// A parsed blocked_names / allowed_names file: an ordered list of typed line-models plus the
-/// lint findings. Parsing replicates dnscrypt-proxy 2.1.16's shared loader spine
-/// (<see cref="RuleTextLines"/>) then <c>ParseTimeBasedRule</c> (the <c>@schedule</c> split) and
-/// <c>PatternMatcher.Add</c> (<see cref="NameRule.Classify"/>). Names are SKIP-AND-CONTINUE in
-/// the proxy, so our lint is a save-time guard (warn/error), never a start-blocker, and parsing
-/// NEVER throws (except <see cref="ArgumentNullException"/> for null args, of which there are
-/// none on the parse path — a null file is treated as empty).
+/// lint findings. dnscrypt-proxy 2.1.20 checks regex directives before ordinary comments and
+/// schedules. A rejected regex prevents the whole list from loading. Ordinary invalid rules
+/// are skipped individually.
 /// </summary>
 public sealed class NameRuleFile
 {
@@ -32,6 +29,26 @@ public sealed class NameRuleFile
     /// <summary>All lint findings across the file (1-based line numbers), in line order.</summary>
     public IReadOnlyList<RuleLintFinding> Findings { get; }
 
+    /// <summary>Detects even malformed regex directives before a file is written or enabled.</summary>
+    public static bool ContainsRegexDirective(string? text)
+    {
+        var remaining = text.AsSpan();
+        if (!remaining.IsEmpty && remaining[0] == '\uFEFF')
+            remaining = remaining[1..];
+
+        while (!remaining.IsEmpty)
+        {
+            var lf = remaining.IndexOf('\n');
+            var line = lf < 0 ? remaining : remaining[..lf];
+            if (NameRuleRegex.IsCandidate(line))
+                return true;
+            if (lf < 0)
+                break;
+            remaining = remaining[(lf + 1)..];
+        }
+        return false;
+    }
+
     /// <summary>
     /// Parses <paramref name="text"/> into an ordered, typed line list plus lint findings. A
     /// <see langword="null"/> or empty input yields an empty file. Never throws.
@@ -42,10 +59,29 @@ public sealed class NameRuleFile
         var findings = new List<RuleLintFinding>();
 
         var rawLines = RuleTextLines.SplitLines(text);
+        var regexCount = 0;
         for (var i = 0; i < rawLines.Count; i++)
         {
             var lineNumber = i + 1; // 1-based
             var raw = rawLines[i];
+            if (NameRuleRegex.IsCandidate(raw))
+            {
+                NameRule? rule = null;
+                var error = regexCount >= NameRuleRegex.MaxRules
+                    ? $"A name list may contain at most {NameRuleRegex.MaxRules} regex rules."
+                    : NameRuleRegex.Parse(raw, out rule);
+                if (error is null)
+                {
+                    regexCount++;
+                    lines.Add(new NameRuleLine(rule!));
+                }
+                else
+                {
+                    findings.Add(new RuleLintFinding(RuleLintSeverity.Error, lineNumber, error));
+                    lines.Add(new UnparsedLine(raw, null));
+                }
+                continue;
+            }
             var (content, comment) = RuleTextLines.StripInlineComment(raw);
 
             // Full-line comment: no content, the whole line is the comment.
@@ -111,6 +147,9 @@ public sealed class NameRuleFile
 
             switch (Lines[i])
             {
+                case NameRuleLine { Rule.Kind: NamePatternKind.Regex } regex:
+                    sb.Append(regex.Rule.RawLine);
+                    break;
                 case NameRuleLine { Rule: var rule }:
                     sb.Append(rule.Pattern);
                     if (rule.Schedule is not null)
@@ -145,6 +184,10 @@ public sealed class NameRuleFile
             }
         }
 
+        // If canonicalization puts a literal U+FEFF at byte zero, the next reader will
+        // consume it as a BOM and could interpret the rest of an ordinary rule as regex:.
+        if (sb.Length > 0 && sb[0] == '\uFEFF')
+            sb.Insert(0, '\uFEFF');
         return sb.ToString();
     }
 
@@ -189,7 +232,7 @@ public sealed class NameRuleFile
         {
             // Bare trailing '@': the proxy treats it as a plain unconditional block (no schedule).
             schedule = null;
-            warning = $"rule '{content}' ends with a bare '@' and no schedule name — the proxy treats it as an unconditional block (matching dnscrypt-proxy 2.1.16)";
+            warning = $"rule '{content}' ends with a bare '@' and no schedule name — the proxy applies the rule unconditionally";
             return true;
         }
 

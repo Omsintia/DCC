@@ -13,13 +13,9 @@ namespace DnsCryptControl.UI.Views;
 /// <summary>
 /// Shell window. Code-behind is intentionally free of business logic beyond wiring the
 /// system theme watcher and forwarding tab lifecycle to the tab view-models:
-/// <see cref="DashboardViewModel.StartPolling"/> once on <see cref="Window.Loaded"/> (so
-/// the Dashboard reflects ground truth from first paint even if the Dashboard tab is never
-/// (re)selected — <c>TabView.SelectionChanged</c> does not reliably fire for the tab that is
-/// already selected at load) AND on every selection back to the Dashboard tab;
-/// <see cref="DashboardViewModel.StopPolling"/> when navigating away and on window close.
-/// <see cref="DashboardViewModel.StartPolling"/> is itself idempotent, so these two start
-/// paths can never race into two concurrent poll loops. Selecting the Configuration tab
+/// Starts Dashboard diagnostics when the Dashboard is visible and uses passive helper status
+/// for the tray while the Dashboard is hidden. Polling stops when the shell exits.
+/// Selecting the Configuration tab
 /// forwards to <see cref="ConfigurationViewModel.OnTabActivatedAsync"/> (E3/F2: silent
 /// freshness reload — the VM itself refuses while dirty or busy).
 /// </summary>
@@ -32,6 +28,7 @@ public partial class MainWindow
     /// <summary>Set by the tray "Quit" before closing so the close-to-tray intercept is bypassed and the
     /// app actually exits (a plain window close with the pref on hides to the tray instead).</summary>
     private bool _reallyExit;
+    private bool _dashboardPollingEnabled;
     private System.Windows.Forms.NotifyIcon? _trayIcon;
     private System.Windows.Forms.ContextMenuStrip? _trayMenu;
 
@@ -83,6 +80,8 @@ public partial class MainWindow
         DataContext = viewModel;
         CreateTrayIcon();
         Loaded += MainWindow_Loaded;
+        IsVisibleChanged += (_, _) => UpdateDashboardPolling();
+        StateChanged += (_, _) => UpdateDashboardPolling();
         Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
     }
@@ -162,7 +161,8 @@ public partial class MainWindow
         // theme after the ctor. Chrome live-updates, so this is the last word for it. Fail-closed in the applier.
         _themeApplier.Apply(_uiState.Load().Theme);
 
-        _viewModel.Dashboard.StartPolling();
+        _dashboardPollingEnabled = true;
+        UpdateDashboardPolling();
         // Phase 5e (FIX HIGH-1, per-session model): query logging must never outlive the session that
         // enabled it. If a prior session (or a crash) left query_log.file SET, the LocalSystem proxy has
         // been appending the user's browsing history to the per-user query log — UNSHREDDED — the entire
@@ -183,7 +183,7 @@ public partial class MainWindow
     /// <summary>
     /// Phase 5f close-to-tray: when "keep running in the tray on close" is on and this is a real user
     /// close (not the tray "Quit", which sets <see cref="_reallyExit"/>), cancel the close and hide to the
-    /// tray instead of exiting. The Dashboard poll loop keeps running while hidden (status stays fresh).
+    /// tray instead of exiting. Passive status updates keep the tray current while hidden.
     /// </summary>
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
@@ -219,6 +219,8 @@ public partial class MainWindow
     {
         ShellTabView.SelectedItem = QueryMonitorTabItem;
     }
+
+    public void NavigateToResolvers() => ShellTabView.SelectedItem = ResolversTabItem;
 
     /// <summary>Programmatic navigation to the Configuration tab plus a section-nav focus
     /// (5g-2: the Resolvers hint deep-links to "Server selection"). Same lifecycle guarantees
@@ -350,6 +352,9 @@ public partial class MainWindow
         {
             ProtectionStatusView.ProtectedVerified => _trayIconGreen,
             ProtectionStatusView.PartiallyProtected => _trayIconOrange,
+            ProtectionStatusView.Verifying => _trayIconOrange,
+            ProtectionStatusView.EasyCryptChecking or ProtectionStatusView.EasyCryptPaused or ProtectionStatusView.EasyCryptClassic
+                => _trayIconOrange,
             _ => _trayIconGrey,
         };
 
@@ -362,10 +367,23 @@ public partial class MainWindow
         {
             ProtectionStatusView.ProtectedVerified => "DnsCrypt Control - Protected",
             ProtectionStatusView.PartiallyProtected => "DnsCrypt Control - Leak detected",
+            ProtectionStatusView.Verifying => "DnsCrypt Control - Verifying DNS",
+            ProtectionStatusView.EasyCryptChecking => "DnsCrypt Control - Checking relay route",
+            ProtectionStatusView.EasyCryptPaused => "DnsCrypt Control - DNS paused",
+            ProtectionStatusView.EasyCryptClassic => "DnsCrypt Control - Relayed DNS fallback",
             ProtectionStatusView.ProxyStopped => "DnsCrypt Control - Proxy stopped",
             ProtectionStatusView.Unprotected => "DnsCrypt Control - Not protected",
             _ => "DnsCrypt Control",
         };
+    }
+
+    private void UpdateDashboardPolling()
+    {
+        if (!_dashboardPollingEnabled) return;
+
+        var dashboardVisible = IsVisible && WindowState != WindowState.Minimized &&
+            ReferenceEquals(ShellTabView.SelectedItem, DashboardTabItem);
+        _viewModel.Dashboard.StartPolling(statusOnly: !dashboardVisible);
     }
 
     /// <summary>
@@ -392,13 +410,7 @@ public partial class MainWindow
         _viewModel.QueryMonitor.IsActive =
             ReferenceEquals(ShellTabView.SelectedItem, QueryMonitorTabItem);
 
-        if (ReferenceEquals(ShellTabView.SelectedItem, DashboardTabItem))
-        {
-            _viewModel.Dashboard.StartPolling();
-            return;
-        }
-
-        _viewModel.Dashboard.StopPolling();
+        UpdateDashboardPolling();
 
         if (ReferenceEquals(ShellTabView.SelectedItem, ConfigurationTabItem))
         {
@@ -430,6 +442,7 @@ public partial class MainWindow
     {
         _revealBackstop?.Stop();
         _revealBackstop = null;
+        _dashboardPollingEnabled = false;
         _viewModel.Dashboard.StopPolling();
         DisposeTrayIcon();
     }

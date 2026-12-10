@@ -22,6 +22,7 @@ public partial class ResolversView
     private ResolversViewModel? _boundViewModel;
     private ContentDialog? _consentDialog;
     private bool _consentDialogOpen;
+    private bool _pqDialogOpen;
 
     public ResolversView()
     {
@@ -30,6 +31,40 @@ public partial class ResolversView
     }
 
     private ResolversViewModel? ViewModel => DataContext as ResolversViewModel;
+
+    private async void CheckPostQuantum_Click(object sender, RoutedEventArgs e) => await ShowPqAsync(PostQuantumCheckScope.Visible);
+    private async void CheckPoolPostQuantum_Click(object sender, RoutedEventArgs e) => await ShowPqAsync(PostQuantumCheckScope.Pool);
+    private async void DiscoverPostQuantum_Click(object sender, RoutedEventArgs e) => await ShowPqAsync(PostQuantumCheckScope.Discovery);
+
+    private async Task ShowPqAsync(PostQuantumCheckScope scope)
+    {
+        if (_pqDialogOpen || _consentDialogOpen || ViewModel is not { } vm || FindDialogHost() is not { } host) return;
+        var request = vm.RequestPostQuantum(scope);
+        if (request is null) return;
+        _pqDialogOpen = true;
+        try
+        {
+            if (!request.Remembered)
+            {
+                var consent = (ContentDialog)FindResource("PqCheckDialog");
+                consent.DataContext = request;
+                consent.DialogHostEx = host;
+                if (await consent.ShowAsync(CancellationToken.None) != ContentDialogResult.Primary)
+                { vm.CancelPostQuantum(); return; }
+            }
+            await vm.ConfirmPostQuantumAsync(request, request.RememberPoolRecheck);
+            if (!IsVisible || scope != PostQuantumCheckScope.Discovery || vm.PostQuantumPicks.Count == 0) return;
+            var picks = (ContentDialog)FindResource("PqPickDialog");
+            picks.DataContext = vm;
+            picks.DialogHostEx = host;
+            picks.SecondaryButtonText = vm.CanAddPostQuantumPicks ? "Add to my pool" : "";
+            var result = await picks.ShowAsync(CancellationToken.None);
+            if (result is ContentDialogResult.Primary or ContentDialogResult.Secondary)
+                await vm.StagePostQuantumAsync(replace: result == ContentDialogResult.Primary);
+            else vm.CancelPostQuantum();
+        }
+        finally { _pqDialogOpen = false; }
+    }
 
     private void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {

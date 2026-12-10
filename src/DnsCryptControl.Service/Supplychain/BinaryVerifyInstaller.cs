@@ -27,20 +27,24 @@ public sealed class BinaryVerifyInstaller : IBinaryVerifyInstaller
     private readonly IProxyServiceController _proxy;
     private readonly InstalledBinaryRecordStore _record;
     private readonly Func<byte[], string, string, MinisignVerifyResult> _verify;
+    private readonly Func<Func<PlatformResult>, PlatformResult>? _withManagedConfig;
 
     /// <summary>Production ctor: binds the real Group-B verifier with the pinned release key.</summary>
-    public BinaryVerifyInstaller(ProtectedPaths paths, IProxyServiceController proxy, InstalledBinaryRecordStore record)
-        : this(paths, proxy, record, BindVerifier()) { }
+    public BinaryVerifyInstaller(ProtectedPaths paths, IProxyServiceController proxy, InstalledBinaryRecordStore record,
+        Func<Func<PlatformResult>, PlatformResult>? withManagedConfig = null)
+        : this(paths, proxy, record, BindVerifier(), withManagedConfig) { }
 
     /// <summary>Test ctor: inject a verify delegate so the install path is provable without a private key.</summary>
     internal BinaryVerifyInstaller(ProtectedPaths paths, IProxyServiceController proxy, InstalledBinaryRecordStore record,
-        Func<byte[], string, string, MinisignVerifyResult> verify)
+        Func<byte[], string, string, MinisignVerifyResult> verify,
+        Func<Func<PlatformResult>, PlatformResult>? withManagedConfig = null)
     {
         ArgumentNullException.ThrowIfNull(paths);
         ArgumentNullException.ThrowIfNull(proxy);
         ArgumentNullException.ThrowIfNull(record);
         ArgumentNullException.ThrowIfNull(verify);
         _paths = paths; _proxy = proxy; _record = record; _verify = verify;
+        _withManagedConfig = withManagedConfig;
     }
 
     private static Func<byte[], string, string, MinisignVerifyResult> BindVerifier()
@@ -50,6 +54,13 @@ public sealed class BinaryVerifyInstaller : IBinaryVerifyInstaller
     }
 
     public PlatformResult VerifyAndInstall(string tempZipPath, string expectedTag)
+    {
+        return _withManagedConfig is { } guard
+            ? guard(() => VerifyAndInstallCore(tempZipPath, expectedTag))
+            : VerifyAndInstallCore(tempZipPath, expectedTag);
+    }
+
+    private PlatformResult VerifyAndInstallCore(string tempZipPath, string expectedTag)
     {
         try
         {

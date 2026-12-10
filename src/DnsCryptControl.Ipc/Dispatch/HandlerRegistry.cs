@@ -31,7 +31,11 @@ public static class HandlerRegistry
         IBinaryVerifyInstaller binaryInstaller,
         IProtectionOrchestrator orchestrator,
         IConfigWritePolicy writePolicy,
-        IDnsAttributionSource attributionSource)
+        IDnsAttributionSource attributionSource,
+        IConfigApplyCoordinator? configApply = null,
+        IPostQuantumChecker? postQuantum = null,
+        Func<EasyCryptProbePayload, Result<EasyCryptProbeResponse>>? easyCryptProbe = null,
+        Func<DateTimeOffset?, (string? State, bool? AllowsClassic)>? easyCryptStatus = null)
     {
         ArgumentNullException.ThrowIfNull(proxy);
         ArgumentNullException.ThrowIfNull(store);
@@ -50,7 +54,7 @@ public static class HandlerRegistry
         var handlers = new List<ICommandHandler>
         {
             // Phase 2 — lifecycle + config.
-            new StatusHandler(proxy, killSwitch, leak),
+            new StatusHandler(proxy, killSwitch, leak, easyCryptStatus),
             new StartProxyHandler(proxy),
             new StopProxyHandler(proxy),
             new RestartProxyHandler(proxy),
@@ -84,6 +88,15 @@ public static class HandlerRegistry
             new DisableProtectionHandler(orchestrator),
         };
 
+        if (configApply is not null)
+        {
+            handlers.Add(new ApplyConfigHandler(configApply));
+            handlers.Add(new GetConfigApplyResultHandler(configApply));
+            handlers.Add(new RestoreConfigApplyHandler(configApply));
+        }
+
+        if (postQuantum is not null) handlers.Add(new CheckPostQuantumHandler(postQuantum));
+        if (easyCryptProbe is not null) handlers.Add(new ProbeEasyCryptHandler(easyCryptProbe));
         var implemented = handlers.Select(h => h.Command).ToHashSet();
         foreach (var verb in Enum.GetValues<IpcCommandType>())
         {

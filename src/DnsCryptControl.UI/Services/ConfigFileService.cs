@@ -1,11 +1,11 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using DnsCryptControl.Ipc;
 using DnsCryptControl.Ipc.Commands;
 using DnsCryptControl.Ipc.Serialization;
+using DnsCryptControl.Platform;
 
 namespace DnsCryptControl.UI.Services;
 
@@ -20,40 +20,20 @@ namespace DnsCryptControl.UI.Services;
 /// <see cref="SaveAndApplyAsync"/> owns the whole save orchestration; the UI never
 /// writes the file itself.
 /// </summary>
-public sealed class ConfigFileService : IConfigFileService
+public sealed class ConfigFileService : IConfigFileService, IConfigApplyRecovery, IDisposable
 {
-    /// <summary>The CONFIG save's own business cap (1 MiB), deliberately tighter than the v5
-    /// transport frame cap (<see cref="IpcSerializer.MaxBytes"/>, 16 MiB — that headroom exists
-    /// for rule-file writes): a toml anywhere near 1 MiB is corrupt, and a save the 8 MiB
-    /// <see cref="ConfigReadGuard"/> could never read back would be a self-inflicted brick.</summary>
-    private const int MaxConfigRequestBytes = 1_048_576;
-
-    private static readonly TimeSpan DefaultStatusPollInterval = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan DefaultStatusPollTimeout = TimeSpan.FromSeconds(10);
-
     private readonly IHelperClient _helper;
     private readonly string _configFilePath;
-    private readonly TimeSpan _statusPollInterval;
-    private readonly TimeSpan _statusPollTimeout;
+    // All editors share this service. Keep the operation identity across a broken pipe and
+    // serialize their requests so a later click can only look up an ambiguous in-flight write.
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private ApplyConfigPayload? _outstanding;
 
-    /// <param name="helper">The pipe client every save is sent through.</param>
-    /// <param name="configFilePath">Defaults to <see cref="UiPaths.ConfigFile"/> (the real
-    /// <c>%ProgramData%</c> path). Tests inject a temp file path.</param>
-    /// <param name="statusPollInterval">Post-restart status poll cadence; injectable so
-    /// tests never depend on wall-clock defaults (IC-5).</param>
-    /// <param name="statusPollTimeout">How long the post-restart poll waits for
-    /// <c>ProxyRunning</c> before declaring <see cref="ConfigSaveOutcomeKind.ProxyRejected"/>.</param>
-    public ConfigFileService(
-        IHelperClient helper,
-        string? configFilePath = null,
-        TimeSpan? statusPollInterval = null,
-        TimeSpan? statusPollTimeout = null)
+    public ConfigFileService(IHelperClient helper, string? configFilePath = null)
     {
         ArgumentNullException.ThrowIfNull(helper);
         _helper = helper;
         _configFilePath = configFilePath ?? UiPaths.ConfigFile;
-        _statusPollInterval = statusPollInterval ?? DefaultStatusPollInterval;
-        _statusPollTimeout = statusPollTimeout ?? DefaultStatusPollTimeout;
     }
 
     public ConfigLoadResult Load()
@@ -97,94 +77,170 @@ public sealed class ConfigFileService : IConfigFileService
         }
     }
 
-    public async Task<ConfigSaveOutcome> SaveAndApplyAsync(string candidateText, string baseSha256, CancellationToken ct)
+    public Task<ConfigSaveOutcome> SaveAndApplyAsync(string candidateText, string baseSha256, CancellationToken ct) =>
+        SaveAndApplyCoreAsync(candidateText, baseSha256, false, null, ct);
+
+    public Task<ConfigSaveOutcome> SaveEasyCryptAsync(string candidateText, string baseSha256, Func<bool>? hasDrafts, CancellationToken ct) =>
+        SaveAndApplyCoreAsync(candidateText, baseSha256, true, hasDrafts, ct);
+
+    private async Task<ConfigSaveOutcome> SaveAndApplyCoreAsync(string candidateText, string baseSha256,
+        bool easyCrypt, Func<bool>? hasDrafts, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(candidateText);
         ArgumentNullException.ThrowIfNull(baseSha256);
 
-        // Step 0 — version-skew gate (P5b-E1). A v1 helper deserializing the v2 payload
-        // silently IGNORES BaseSha256 (unknown JSON property) and writes with no CAS and
-        // no OPSEC write policy, so a mismatched helper must be refused BEFORE any
-        // WriteConfig frame is ever sent — fail-open otherwise.
-        var status = await _helper.GetStatusAsync(ct).ConfigureAwait(false);
-        if (status is null || !status.Success || status.Value is null)
+        await _saveGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return new ConfigSaveOutcome(
-                ConfigSaveOutcomeKind.HelperUnavailable,
-                "helper unavailable — the save was not attempted");
-        }
+            var status = await _helper.GetStatusAsync(ct).ConfigureAwait(false);
+            if (status is not { Success: true, Value: not null })
+                return _outstanding is { } previous ? Uncertain(previous.OperationId) :
+                    new(ConfigSaveOutcomeKind.HelperUnavailable, "The helper is unavailable. The save was not sent.");
+            if (status.Value.ProtocolVersion != IpcProtocol.Version)
+                return new(ConfigSaveOutcomeKind.HelperIncompatible,
+                    $"Helper protocol version {status.Value.ProtocolVersion} does not match this app ({IpcProtocol.Version}). Update both before saving.");
 
-        if (status.Value.ProtocolVersion != IpcProtocol.Version)
-        {
-            return new ConfigSaveOutcome(
-                ConfigSaveOutcomeKind.HelperIncompatible,
-                $"helper protocol version {status.Value.ProtocolVersion} does not match this app's ({IpcProtocol.Version}) — update the helper and app together, then retry");
-        }
-
-        // Step 1 — size pre-check on the ACTUAL request frame (envelope + JSON string-
-        // escaping inflation, exactly the bytes HelperClient would send). The transport
-        // itself fails closed on oversize (C1), but that surfaces as a lost reply —
-        // this gives the friendly outcome without touching the pipe again. The CONFIG
-        // save keeps its own 1 MiB business cap even though the v5 transport frame allows
-        // 16 MiB (for rule files): a toml near 1 MiB is already corrupt (a real config is
-        // a few KB), and ConfigReadGuard refuses to read anything past 8 MiB — allowing a
-        // save the app could never load back would be a self-inflicted brick.
-        var payloadJson = IpcSerializer.SerializePayload(new WriteConfigPayload(candidateText, baseSha256));
-        var requestJson = IpcSerializer.Serialize(new IpcRequest(IpcCommandType.WriteConfig, payloadJson));
-        if (Encoding.UTF8.GetByteCount(requestJson) > MaxConfigRequestBytes)
-        {
-            return new ConfigSaveOutcome(
-                ConfigSaveOutcomeKind.TooLarge,
-                "config is too large to send to the helper (limit 1 MiB per request) — trim it before saving");
-        }
-
-        // Step 2 — the policy-gated compare-and-swap write (BE-6/IC-3, enforced
-        // helper-side). Refusal messages are surfaced verbatim (IC-10).
-        var write = await _helper.WriteConfigAsync(candidateText, baseSha256, ct).ConfigureAwait(false);
-        if (write is null)
-        {
-            return new ConfigSaveOutcome(
-                ConfigSaveOutcomeKind.HelperUnavailable,
-                "the helper did not reply to the save — it may not have been applied; reload before retrying");
-        }
-
-        if (!write.Success)
-        {
-            return write.Code == IpcErrorCode.Conflict
-                ? new ConfigSaveOutcome(ConfigSaveOutcomeKind.Conflict, write.Message)
-                : new ConfigSaveOutcome(ConfigSaveOutcomeKind.Rejected, write.Message);
-        }
-
-        // Step 3 — apply: restart the proxy, then verify it actually came back up.
-        // The write ALREADY happened past this point, so a lost/failed restart is
-        // RestartFailed — never HelperUnavailable (which implies nothing changed).
-        var restart = await _helper.RestartProxyAsync(ct).ConfigureAwait(false);
-        if (restart is null || !restart.Success)
-        {
-            return new ConfigSaveOutcome(
-                ConfigSaveOutcomeKind.RestartFailed,
-                "config saved, but the proxy restart failed or its reply was lost — status unverified");
-        }
-
-        var stopwatch = Stopwatch.StartNew();
-        while (true)
-        {
-            var poll = await _helper.GetStatusAsync(ct).ConfigureAwait(false);
-            if (poll is { Success: true, Value.ProxyRunning: true })
+            if (_outstanding is { } existing)
             {
-                return new ConfigSaveOutcome(ConfigSaveOutcomeKind.Applied, null);
+                var prior = await LookupAsync(existing.OperationId, ct).ConfigureAwait(false);
+                if (_outstanding is null && (existing.TomlText != candidateText || existing.BaseSha256 != baseSha256 ||
+                    existing.EasyCryptPreset != easyCrypt))
+                    return new(ConfigSaveOutcomeKind.Conflict,
+                        $"The previous save ({existing.OperationId}) finished with status {prior.Kind}. Review the current configuration before applying your newer edits.");
+                return prior;
             }
 
-            if (stopwatch.Elapsed >= _statusPollTimeout)
+            var request = new ApplyConfigPayload(Guid.NewGuid(), baseSha256, candidateText, easyCrypt);
+            var envelope = new IpcRequest(IpcCommandType.ApplyConfig, IpcSerializer.SerializePayload(request));
+            if (IpcSerializer.IsConfigRequestTooLarge(IpcSerializer.Serialize(envelope)))
+                return new(ConfigSaveOutcomeKind.TooLarge, "The configuration exceeds the 1 MiB request limit. Trim it before saving.");
+            if (hasDrafts?.Invoke() == true)
+                return new(ConfigSaveOutcomeKind.Conflict, "Save or discard your pending DNS edits before applying a preset.");
+
+            _outstanding = request;
+            try
             {
-                // §7.3: DNS stays pointed at loopback by construction — nothing to roll
-                // back here — but the outcome is distinct and never rendered green.
-                return new ConfigSaveOutcome(
-                    ConfigSaveOutcomeKind.ProxyRejected,
-                    "config saved and restart issued, but the proxy did not report running — the new config appears rejected by the proxy");
+                var reply = await _helper.ApplyConfigAsync(request, ct).ConfigureAwait(false);
+                if (reply is { Success: false } && reply.Code is IpcErrorCode.ValidationFailed or IpcErrorCode.Conflict or IpcErrorCode.NotAuthorized or IpcErrorCode.Unsupported)
+                {
+                    _outstanding = null;
+                    return new(reply.Code == IpcErrorCode.Conflict ? ConfigSaveOutcomeKind.Conflict : ConfigSaveOutcomeKind.Rejected,
+                        reply.Message ?? "The helper refused the configuration.");
+                }
+                if (reply is { Success: true, Value: { } result } && result.OperationId == request.OperationId && result.State != ConfigApplyState.Pending)
+                    return Receive(result);
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException)
+            {
+                if (ct.IsCancellationRequested) return Uncertain(request.OperationId);
             }
 
-            await Task.Delay(_statusPollInterval, ct).ConfigureAwait(false);
+            return await LookupAsync(request.OperationId, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _saveGate.Release();
         }
     }
+
+    public async Task<ConfigSaveOutcome> CheckApplyAsync(Guid? operationId, CancellationToken ct)
+    {
+        await _saveGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await LookupAsync(operationId ?? _outstanding?.OperationId, ct, explicitReview: true).ConfigureAwait(false);
+        }
+        finally { _saveGate.Release(); }
+    }
+
+    public async Task<ConfigSaveOutcome> RestoreApplyAsync(Guid operationId, CancellationToken ct)
+    {
+        await _saveGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (operationId == Guid.Empty) return new(ConfigSaveOutcomeKind.Unknown, "An operation ID is required.");
+            var status = await _helper.GetStatusAsync(ct).ConfigureAwait(false);
+            if (status is not { Success: true, Value: not null } || status.Value.ProtocolVersion != IpcProtocol.Version)
+                return new(ConfigSaveOutcomeKind.HelperUnavailable, "A matching helper is required before restoring this operation.", OperationId: operationId);
+            // Re-read under the same client gate. A receipt may have become terminal since the
+            // confirmation was displayed. The helper checks again against its current journal.
+            var before = await LookupAsync(operationId, ct).ConfigureAwait(false);
+            if (before.Kind is not (ConfigSaveOutcomeKind.Pending or ConfigSaveOutcomeKind.RecoveryRequired)) return before;
+            try
+            {
+                var reply = await _helper.RestoreConfigApplyAsync(operationId, ct).ConfigureAwait(false);
+                if (reply is { Success: true, Value: { } result } && result.OperationId == operationId)
+                    return Receive(result);
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException)
+            {
+                if (ct.IsCancellationRequested) return Uncertain(operationId);
+            }
+            return await LookupAsync(operationId, ct).ConfigureAwait(false);
+        }
+        finally { _saveGate.Release(); }
+    }
+
+    private async Task<ConfigSaveOutcome> LookupAsync(Guid? id, CancellationToken ct, bool explicitReview = false)
+    {
+        try
+        {
+            var reply = await _helper.GetConfigApplyResultAsync(id, ct).ConfigureAwait(false);
+            if (reply is { Success: true, Value: { } result } && (id is null || result.OperationId == id))
+            {
+                if (result.OperationId == Guid.Empty)
+                    return result.State == ConfigApplyState.Unknown
+                        ? new(ConfigSaveOutcomeKind.Unknown, result.Message ?? "The helper has no recorded save operation.")
+                        : new(ConfigSaveOutcomeKind.RecoveryRequired, result.Message ?? "The helper could not identify the active recovery operation.");
+                if (explicitReview && result.State == ConfigApplyState.Unknown)
+                {
+                    if (_outstanding?.OperationId == result.OperationId) _outstanding = null;
+                    return new(ConfigSaveOutcomeKind.Unknown, $"The helper has no record of operation {result.OperationId}. Review the configuration on disk before starting a new save.", OperationId: result.OperationId);
+                }
+                return Receive(result);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException)
+        {
+            // An unavailable receipt says nothing about the files or the proxy.
+        }
+        return id is { } specific ? Uncertain(specific) :
+            new(ConfigSaveOutcomeKind.Unknown, "The latest save result could not be read from the helper.");
+    }
+
+    private ConfigSaveOutcome Receive(ConfigApplyResult result)
+    {
+        var kind = result.State switch
+        {
+            ConfigApplyState.Applied => ConfigSaveOutcomeKind.Applied,
+            ConfigApplyState.Restored => ConfigSaveOutcomeKind.Restored,
+            ConfigApplyState.RestoredUnverified => ConfigSaveOutcomeKind.RestoredUnverified,
+            ConfigApplyState.RecoveryRequired => ConfigSaveOutcomeKind.RecoveryRequired,
+            ConfigApplyState.Pending => ConfigSaveOutcomeKind.Pending,
+            ConfigApplyState.Conflict => ConfigSaveOutcomeKind.Conflict,
+            ConfigApplyState.Rejected => ConfigSaveOutcomeKind.Rejected,
+            _ => ConfigSaveOutcomeKind.Unknown,
+        };
+        string? message = kind switch
+        {
+            ConfigSaveOutcomeKind.Restored => "The helper restored the previous configuration.",
+            ConfigSaveOutcomeKind.RestoredUnverified => "The previous files and service state were restored. DNS readiness could not be verified.",
+            ConfigSaveOutcomeKind.RecoveryRequired => $"The helper could not finish recovery for save {result.OperationId}. Check Save recovery in Configuration.",
+            ConfigSaveOutcomeKind.Pending => $"The helper is still processing save {result.OperationId}. Check it under Save recovery in Configuration.",
+            ConfigSaveOutcomeKind.Unknown => Uncertain(result.OperationId).Message,
+            _ => null,
+        };
+        if (!string.IsNullOrWhiteSpace(result.Message))
+            message = message is null ? result.Message : message + " " + result.Message;
+
+        if (_outstanding?.OperationId == result.OperationId && kind is not (ConfigSaveOutcomeKind.Pending or ConfigSaveOutcomeKind.Unknown or ConfigSaveOutcomeKind.RecoveryRequired))
+            _outstanding = null;
+        var sha = result.BaseSha256 is { Length: 64 } verified && verified.All(char.IsAsciiHexDigit) ? verified : null;
+        return new(kind, message, sha, result.OperationId);
+    }
+
+    private static ConfigSaveOutcome Uncertain(Guid id) =>
+        new(ConfigSaveOutcomeKind.Unknown, $"The result of save {id} is unknown. Check it under Save recovery in Configuration.", OperationId: id);
+
+    public void Dispose() => _saveGate.Dispose();
 }

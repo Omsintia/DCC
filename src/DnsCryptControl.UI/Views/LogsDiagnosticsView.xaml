@@ -44,6 +44,9 @@
         <!-- ===================== Health snapshot (reuses the existing status/diagnostics, IC-2). ===================== -->
         <Border Grid.Row="1" BorderBrush="#22808080" BorderThickness="1" CornerRadius="8" Padding="16" Margin="0,0,0,12">
             <StackPanel>
+                <ui:InfoBar Title="Last name-list recovery" Severity="Warning" IsOpen="True" IsClosable="False"
+                            Margin="0,0,0,8" Message="{Binding NameListRecoveryMessage}"
+                            Visibility="{Binding NameListRecoveryMessage, Converter={StaticResource NullToVisibility}}" />
                 <Grid Margin="0,0,0,8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
@@ -88,7 +91,7 @@
                     <TextBlock Grid.Row="4" Grid.Column="0" Text="Leak mitigations" Style="{StaticResource HealthLabel}" />
                     <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding LeakMitigationsEnabled, Converter={StaticResource YesNo}}" Style="{StaticResource HealthValue}" />
 
-                    <TextBlock Grid.Row="0" Grid.Column="3" Text="Active resolver" Style="{StaticResource HealthLabel}" />
+                    <TextBlock Grid.Row="0" Grid.Column="3" Text="Configured resolver" Style="{StaticResource HealthLabel}" />
                     <TextBlock Grid.Row="0" Grid.Column="4" Text="{Binding ActiveResolver, TargetNullValue=—}" Style="{StaticResource HealthValue}" />
                     <TextBlock Grid.Row="1" Grid.Column="3" Text="Helper build" Style="{StaticResource HealthLabel}" />
                     <TextBlock Grid.Row="1" Grid.Column="4" Text="{Binding HelperBuild}" Style="{StaticResource HealthValue}" />

@@ -1,21 +1,22 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-  Download + SHA-256-verify the pinned dnscrypt-proxy 2.1.16 (win64) and extract dnscrypt-proxy.exe for
+  Download + SHA-256-verify the pinned dnscrypt-proxy 2.1.21 (win64) and extract dnscrypt-proxy.exe for
   packaging. Fail-closed on a hash mismatch (delete + throw) - the supply-chain pin, same posture as
   tools/fuzz-harnesses/get-driver.ps1.
 
 .DESCRIPTION
-  The proxy is a third-party VENDOR-signed binary we bundle as-is (dnscrypt-proxy 2.1.16 confirmed the
-  latest stable). It is NOT committed (a ~4.6 MB blob); this script fetches the official GitHub release
-  zip, verifies the pinned hash, and extracts just dnscrypt-proxy.exe. Idempotent: a cached, hash-verified
-  zip is reused with no network.
+  The proxy is bundled as published by DNSCrypt. This script downloads the official Windows x64
+  release archive, verifies the pinned SHA-256 and extracts dnscrypt-proxy.exe. If the cached
+  archive matches the pin, the build can reuse it offline.
 
 .PARAMETER Dest   Path to write dnscrypt-proxy.exe. Default tools/packaging/.cache/dnscrypt-proxy.exe.
 .PARAMETER Force  Re-download even if the cached zip verifies.
 
-.NOTES  Requires network on first run (dev/build machine). Bump $Tag + $Sha256 together to update;
-        also update the tag literal in tools/packaging/build-package.ps1 (installed-binary.json).
+.NOTES
+  Before changing $Tag and $Sha256, verify the ZIP's detached minisign signature with the release key published at
+  https://github.com/DNSCrypt/dnscrypt-proxy/wiki/Installation#verification-of-downloaded-files
+  Update the installed-binary.json tag in build-package.ps1, the packaging README and THIRD-PARTY-NOTICES.md.
 #>
 [CmdletBinding()]
 param(
@@ -27,9 +28,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # --- Pin (bump both together when upgrading the proxy) ---------------------------------------------
-$Tag     = '2.1.16'
+$Tag     = '2.1.21'
 $ZipName = "dnscrypt-proxy-win64-$Tag.zip"
-$Sha256  = '4373C380B0E261D6D511B299FB4EDCE99F13D0D86A7DB7E2EE4CAD0FA1CE0078'
+$Sha256  = 'D4EAF32B53ED47351D7D4A92675FECD578F1A47F4FCDDA0B31464EE6132EE033'
 $Url     = "https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/$Tag/$ZipName"
 # --------------------------------------------------------------------------------------------------
 
